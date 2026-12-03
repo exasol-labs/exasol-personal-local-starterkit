@@ -118,13 +118,13 @@
     },
     "exasol-dash": {
       "repo": "exasol-labs/dash-server",
-      "ref": "v0.2.1",
-      "commit": "0cb2f2d7b9050f8305e62d0f9212a8b0149a223b",
+      "ref": "v0.3.1",
+      "commit": "cef65219a80979970d6a76d8fd8bb0556c25c8ec",
       "path": "skills",
       "addon": "dash-server",
       "files": {
         "LICENSE": "698ff0a21dda28693d62075a7fa403cb5e4bdd429dbd6039b8ebe41fd7d03631",
-        "SKILL.md": "31148ded4b5a1d984d0270215a26d4ee6b38358c99eec4727dcf4651881e359c",
+        "SKILL.md": "c9c11c67a2174a3fb442db3daf57cfc5669fba9ed9eeb87873000f7108f2efe1",
         "pyexasol_skill.md": "ae693c64f91178d99cbf1849e69813dca8093912c1f0398d7a75c92e78a3c43d"
       }
     },

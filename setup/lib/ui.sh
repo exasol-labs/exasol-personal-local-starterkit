@@ -330,57 +330,133 @@ _UI_SPIN_OWNER=''
 _UI_SPIN_INDENT='  '
 _UI_SPIN_PREFIX=''
 
-# A GROUPED STEP DRAWN AS A BAR. "Setup Utilities" shows its items as one bar
-# line under the ticks of the items already done:
+# A GROUPED STEP DRAWN AS A BAR. "Setup Utilities" shows the item running now
+# as TWO lines under the ticks of the items already done:
 #
-#     ✓ Data Loader                                          (14s)
-#     ███████░░░░░░░░░░░░░  1/3  SQL Preprocessor · verifying checksum (3s)
+#     ✓ Data Loader                                                (14s)
+#     2/3  SQL Preprocessor                   ███████░░░░░░░░░░░░░ (3s)
+#          verifying checksum
 #
-# The bar, the count and the item's name are fixed for the item; what follows
-# the dot is whatever the item's own code says it is doing now. That code calls
-# ui_spin_begin as it always has, often from a subshell (exakit_soft_step), so
-# the words go through a FILE the animator reads every frame: a subshell cannot
-# reach the animator's variables, and a second animator would paint over this
-# one. While the bar runs, ui_spin_begin/_end only write and clear that file,
-# and pause/resume do nothing (the item's own lines are held anyway). Display
-# only. Twins: Start-ExakitStepBar / Stop-ExakitStepBar in ui.ps1.
+# The count and the item's name lead; the bar and the time sit at a FIXED
+# column (_ui_bar_geometry), so nothing on the first line moves while the item
+# runs, and the ticks above put their times in that same column. The second line
+# is whatever the item's own code says it is doing now, dim, under the name and
+# cut to the terminal's width so it never wraps. It is drawn even while empty:
+# the frame is always two lines, so every redraw is the same cursor dance and
+# the stop clears exactly what was drawn.
+#
+# The item's code calls ui_spin_begin as it always has, often from a subshell
+# (exakit_soft_step), so the words go through a FILE the animator reads every
+# frame: a subshell cannot reach the animator's variables, and a second
+# animator would paint over this one. While the bar runs, ui_spin_begin/_end
+# only write and clear that file, and pause/resume do nothing (the item's own
+# lines are held anyway). Display only. Twins: Start-ExakitStepBar /
+# Stop-ExakitStepBar in ui.ps1.
 _UI_BAR_FILE=''
 _UI_BAR_TITLE=''
-# ui_bar_begin <done> <total> <title> — start the bar for one item. Plain mode
-# or not a terminal: nothing (the item's tick line still prints when it ends).
+# The time column and the detail's width of the bar drawn last. They outlive
+# the bar on purpose: exakit_item_end lines its tick up with them after the bar
+# is gone. Empty: no bar was drawn (plain mode), and the tick keeps its own
+# padding.
+_UI_BAR_TCOL=''
+_UI_BAR_DMAX=''
+# Rows the running animation owns: 2 for the bar, so its stop clears both.
+_UI_SPIN_ROWS=1
+# _ui_bar_geometry <columns> — "<time-column> <bar-width>" for the bar's first
+# line. The time sits at column 65 (from the left edge, 0-based) wherever there
+# is room for it, so a wide terminal does not push it away from the name; a
+# narrower one pulls it in, keeping seven columns for "(999s)" plus ONE COLUMN
+# LEFT UNWRITTEN (the pending-wrap flag: see ui_progress_line). The bar keeps its
+# twenty cells until the name would have fewer than eight columns, then gives
+# them up down to eight. ⇄ twin: Get-ExakitStepBarGeometry in ui.ps1.
+_ui_bar_geometry() {
+    _ubg_t=$(( $1 - 8 ))
+    [ "$_ubg_t" -le 65 ] || _ubg_t=65
+    _ubg_bw=20
+    # name column (4 + "1/3  ") + at least 8 for the name + a 2-column gap +
+    # the bar + the space before the time.
+    _ubg_room=$(( _ubg_t - 1 - _ubg_bw - 2 - 9 ))
+    if [ "$_ubg_room" -lt 8 ]; then
+        _ubg_bw=$(( _ubg_bw - (8 - _ubg_room) ))
+        [ "$_ubg_bw" -ge 8 ] || _ubg_bw=8
+    fi
+    printf '%s %s\n' "$_ubg_t" "$_ubg_bw"
+}
+# _ui_bar_layout <indent> <done> <total> <title> <columns> — lay out the bar's
+# two lines for one item. Sets _UI_BAR_LINE1 (indent, count, the name cut with
+# … when it would reach the bar, the bar and a space: everything but the time,
+# which is the time column wide), _UI_BAR_DIND (the second line's indent, under
+# the name), _UI_BAR_DMAX (how much detail fits after it) and _UI_BAR_TCOL.
+# Variables rather than output, so it runs in the shell that draws and can be
+# checked without a terminal.
+_ui_bar_layout() {
+    _ubl_ind="$1"; _ubl_tot="$3"; _ubl_cols="$5"
+    [ "$_ubl_tot" -gt 0 ] 2>/dev/null || _ubl_tot=1
+    _ubl_done="$2"; [ "$_ubl_done" -gt "$_ubl_tot" ] 2>/dev/null && _ubl_done="$_ubl_tot"
+    # The count names the item running now (1/3 while the first runs); the
+    # bar's fill stays what is done.
+    _ubl_cur=$(( _ubl_done + 1 )); [ "$_ubl_cur" -gt "$_ubl_tot" ] && _ubl_cur="$_ubl_tot"
+    set -- $(_ui_bar_geometry "$_ubl_cols") "$4"
+    _ubl_tcol="$1"; _ubl_bw="$2"
+    _ubl_lead="${_ubl_ind}${_ubl_cur}/${_ubl_tot}  "
+    _ubl_bcol=$(( _ubl_tcol - 1 - _ubl_bw ))
+    _ubl_room=$(( _ubl_bcol - 2 - ${#_ubl_lead} ))
+    [ "$_ubl_room" -ge 1 ] || _ubl_room=1
+    _ubl_name="$(_ui_fit_row "$3" 0 "$_ubl_room")"
+    _ubl_pad=$(( _ubl_bcol - ${#_ubl_lead} - ${#_ubl_name} ))
+    [ "$_ubl_pad" -ge 2 ] || _ubl_pad=2
+    _UI_BAR_LINE1="$(printf '%s%s%*s' "$_ubl_lead" "$_ubl_name" "$_ubl_pad" '')$(ui_bar $(( _ubl_done * 100 / _ubl_tot )) "$_ubl_bw") "
+    _UI_BAR_DIND="$(printf '%*s' "${#_ubl_lead}" '')"
+    _UI_BAR_DMAX=$(( _ubl_cols - 1 - ${#_ubl_lead} ))
+    _UI_BAR_TCOL="$_ubl_tcol"
+}
+# _ui_bar_frame <line1> <detail-indent> <detail> <elapsed> — one frame, both
+# lines, drawn from the first line's start and leaving the cursor back there:
+# no frame ever ends a row lower than it began, so the next \r is home.
+_ui_bar_frame() {
+    printf '\r%s%s(%ss)%s\033[K\n\r%s%s%s%s\033[K\033[1A\r' \
+        "$1" "$UI_DIM" "$4" "$UI_RESET" "$2" "$UI_DIM" "$3" "$UI_RESET"
+}
+# ui_bar_begin <done> <total> <title> — start the bar for one item. Plain mode,
+# not a terminal, or one narrower than 30 columns: nothing (the item's tick
+# line still prints when it ends).
 ui_bar_begin() {
     _UI_BAR_FILE=''
     _UI_BAR_TITLE="$3"
+    _UI_BAR_TCOL=''
+    _UI_BAR_DMAX=''
     [ "${UI_FANCY:-0}" = 1 ] || return 0
     [ -t 1 ] || return 0
+    _ubb_cols="$(_ui_term_cols 2>/dev/null || echo 80)"
+    [ "$_ubb_cols" -ge 30 ] 2>/dev/null || return 0
     _UI_BAR_FILE="$(mktemp "${TMPDIR:-/tmp}/exakit-bar.XXXXXX" 2>/dev/null)" || { _UI_BAR_FILE=''; return 0; }
     # One animation at a time: whatever is drawing this line hands it over.
     if [ -n "${_UI_SPIN_PID:-}" ]; then
         _UI_SPIN_NESTED=0
         _ui_step_stop_spinner
     fi
-    _ubb_tot="$2"; [ "$_ubb_tot" -gt 0 ] 2>/dev/null || _ubb_tot=1
-    _ubb_done="$1"; [ "$_ubb_done" -gt "$_ubb_tot" ] 2>/dev/null && _ubb_done="$_ubb_tot"
-    # The count names the item running now (1/3 while the first runs); the
-    # bar's fill stays what is done.
-    _ubb_cur=$(( _ubb_done + 1 )); [ "$_ubb_cur" -gt "$_ubb_tot" ] && _ubb_cur="$_ubb_tot"
-    _ubb_head="$(ui_bar $(( _ubb_done * 100 / _ubb_tot )))  ${_ubb_cur}/${_ubb_tot}  $3"
+    # Laid out once: the first line does not change while the item runs, and
+    # the time column and the detail's width are set here, in this shell,
+    # before any subshell of the item copies them.
+    _ui_bar_layout "$_UI_SPIN_INDENT" "$1" "$2" "$3" "$_ubb_cols"
     _ubb_t0="$(date +%s 2>/dev/null || echo 0)"
     _ubb_parent=$$
     printf '\033[?25l'
+    _UI_SPIN_ROWS=2
     (
         exec 2>/dev/null    # stopped by SIGTERM: see ui_spin_begin
+        # A frame is two writes (the shell's stdout is line-buffered, and the
+        # frame holds a newline). Killed between them, the cursor would be left
+        # on the second line and the stop would clear only that one. Trapped,
+        # the signal waits for the frame in hand to finish.
+        trap 'exit 0' TERM
         while :; do
             kill -0 "$_ubb_parent" 2>/dev/null || exit 0
             _ubb_sub=''
             [ -f "$_UI_BAR_FILE" ] || exit 0
             read -r _ubb_sub < "$_UI_BAR_FILE" 2>/dev/null || true
             _ubb_el=$(( $(date +%s 2>/dev/null || echo 0) - _ubb_t0 ))
-            if [ -n "$_ubb_sub" ]; then
-                printf '\r%s%s · %s %s(%ss)%s\033[K' "$_UI_SPIN_INDENT" "$_ubb_head" "$_ubb_sub" "$UI_DIM" "$_ubb_el" "$UI_RESET"
-            else
-                printf '\r%s%s %s(%ss)%s\033[K' "$_UI_SPIN_INDENT" "$_ubb_head" "$UI_DIM" "$_ubb_el" "$UI_RESET"
-            fi
+            _ui_bar_frame "$_UI_BAR_LINE1" "$_UI_BAR_DIND" "$_ubb_sub" "$_ubb_el"
             sleep 0.2
         done
     ) &
@@ -388,7 +464,8 @@ ui_bar_begin() {
     _UI_SPIN_OWNER="$$.${BASH_SUBSHELL:-0}"
     disown 2>/dev/null || true
 }
-# ui_bar_end — stop the bar and clear its line (the caller prints the tick).
+# ui_bar_end — stop the bar and clear both its lines (the caller prints the
+# tick).
 ui_bar_end() {
     _ube_file="${_UI_BAR_FILE:-}"
     _UI_BAR_FILE=''
@@ -398,15 +475,24 @@ ui_bar_end() {
     _UI_SPIN_NESTED=0
     _ui_step_stop_spinner
 }
+# ui_bar_tick_width — how wide an item's tick line pads its title so its time
+# lands in the bar's time column: "    ✓ " is six columns and a space precedes
+# the time. Nothing when no bar was drawn.
+ui_bar_tick_width() {
+    [ -n "${_UI_BAR_TCOL:-}" ] || return 0
+    printf '%s\n' $(( _UI_BAR_TCOL - 7 ))
+}
 # _ui_bar_say <label> — what the item is doing now, for the bar to show. The
 # item's own name is already on the bar, so a label that is just that name (the
-# step label run_logged hands down) says nothing new.
+# step label run_logged hands down) says nothing new. Cut to the second line's
+# width here, once, rather than in every frame.
 _ui_bar_say() {
     _ubs="$1"
     case "$_ubs" in
         "$_UI_BAR_TITLE"*) _ubs='' ;;
     esac
     [ -z "$_ubs" ] || _ubs="$(printf '%s' "${_ubs%"${_ubs#?}"}" | tr '[:upper:]' '[:lower:]')${_ubs#?}"
+    [ -z "$_ubs" ] || [ -z "${_UI_BAR_DMAX:-}" ] || _ubs="$(_ui_fit_row "$_ubs" 0 "$_UI_BAR_DMAX")"
     printf '%s\n' "$_ubs" > "$_UI_BAR_FILE" 2>/dev/null || true
 }
 
@@ -448,7 +534,12 @@ ui_spin_begin() {
     # $2 is an ORIGINAL start time, passed only by ui_spin_resume: a spinner that
     # was paused so a line could be printed under it has to carry on counting
     # from where it was, not restart at (0s) every time something prints.
-    _UI_STEP_T0="${2:-$(date +%s 2>/dev/null || echo 0)}"
+    _UI_STEP_T0="${2:-${_UI_SPIN_LIVE_T0:-$(date +%s 2>/dev/null || echo 0)}}"
+    # A live label (ui_spin_live_begin) is what every spinner of that job says,
+    # whatever words its caller passed: the job's own words, then the phase.
+    if [ -n "${_UI_SPIN_LIVE:-}" ] && [ -z "${_UI_SPIN_PREFIX:-}" ]; then
+        _UI_STEP_LABEL="$_UI_SPIN_LIVE${_UI_SPIN_LIVE_SAY:+ · $_UI_SPIN_LIVE_SAY}"
+    fi
     printf '\033[?25l'                          # hide cursor
     # The animator is disowned, so nothing reaps it if the run dies without
     # stopping it (Ctrl-C at a menu, an exit from a subshell that held the pid):
@@ -456,6 +547,10 @@ ui_spin_begin() {
     # that started it each frame and goes when that shell is gone. $$ is that
     # shell's pid even inside ( ), which is the process that matters.
     _usb_parent=$$
+    # The window's width, once (as _ui_bar_layout does): a frame wider than it
+    # wraps, and every frame after it then stacks one more copy of the line.
+    _usb_cols="$(_ui_term_cols 2>/dev/null || echo 80)"
+    case "$_usb_cols" in ''|*[!0-9]*) _usb_cols=80 ;; esac
     (
         # Nothing this loop says on stderr is for the user. The stop is a
         # SIGTERM, and one that lands while `date` runs in the $( ) below
@@ -464,17 +559,36 @@ ui_spin_begin() {
         # line on the user's screen (exakit status, four spinners in a row).
         exec 2>/dev/null
         _i=0
+        # A download under a live label: its size, total and speed join the
+        # words every second frame (ui_spin_live_watch). The same line, the
+        # same loop: nothing else draws it.
+        _usb_watch=''
+        [ -n "${_UI_SPIN_LIVE:-}" ] && [ -z "${_UI_SPIN_PREFIX:-}" ] && _usb_watch="${_UI_SPIN_LIVE_WATCH:-}"
+        _ulp_base="$_UI_STEP_LABEL"; _ulp_n=0
         while :; do
             kill -0 "$_usb_parent" 2>/dev/null || exit 0
             _f="${UI_SPIN_FRAMES[$_i]}"
             _now="$(date +%s 2>/dev/null || echo 0)"
             _el=$((_now - _UI_STEP_T0))
+            if [ -n "$_usb_watch" ]; then
+                _ulp_n=$((_ulp_n + 1))
+                [ $((_ulp_n % 2)) -eq 1 ] && _ui_live_progress "$_now"
+            fi
             if [ -z "$_UI_STEP_LABEL" ]; then
                 # No label: the spinner alone (the heading above says what is coming).
                 printf '\r%s%s%s%s\033[K' "$_UI_SPIN_INDENT" "$UI_ACCENT" "$_f" "$UI_RESET"
             else
+                # The words cut to the window with "…", as _ui_fit_row cuts a
+                # row: the indent, the frame and two spaces, "(<n>s)", and the
+                # last column kept free.
+                _usb_lab="$_UI_STEP_LABEL"
+                _usb_room=$(( _usb_cols - ${#_UI_SPIN_INDENT} - 4 - ${#_el} - 3 ))
+                if [ "${#_usb_lab}" -gt "$_usb_room" ]; then
+                    _usb_keep=$(( _usb_room - 1 )); [ "$_usb_keep" -gt 0 ] || _usb_keep=1
+                    _usb_lab="${_usb_lab:0:$_usb_keep}…"
+                fi
                 printf '\r%s%s%s%s %s %s(%ss)%s\033[K' \
-                    "$_UI_SPIN_INDENT" "$UI_ACCENT" "$_f" "$UI_RESET" "$_UI_STEP_LABEL" \
+                    "$_UI_SPIN_INDENT" "$UI_ACCENT" "$_f" "$UI_RESET" "$_usb_lab" \
                     "$UI_DIM" "$_el" "$UI_RESET"
             fi
             _i=$(((_i + 1) % 10))
@@ -549,11 +663,14 @@ ui_line_release() {
             sleep 0.05; _ulr_n=$((_ulr_n + 1))
         done
     fi
-    _UI_SPIN_PID=''; _UI_BAR_FILE=''; _UI_SPIN_NESTED=0
+    # The bar is two lines: clear from its first to the end of the screen.
+    _ulr_clr='\033[K'
+    [ "${_UI_SPIN_ROWS:-1}" != 2 ] || _ulr_clr='\033[J'
+    _UI_SPIN_PID=''; _UI_BAR_FILE=''; _UI_SPIN_NESTED=0; _UI_SPIN_ROWS=1
     if [ -n "${1:-}" ]; then
-        printf '\r\033[K\033[?25h' > "$1" 2>/dev/null || true
+        printf "\\r${_ulr_clr}\\033[?25h" > "$1" 2>/dev/null || true
     elif [ -t 1 ]; then
-        printf '\r\033[K\033[?25h'
+        printf "\\r${_ulr_clr}\\033[?25h"
     fi
     return 0
 }
@@ -603,6 +720,109 @@ ui_spin_relabel() {
     ui_spin_begin "$1"
 }
 
+# ui_spin_live_begin <words> — ONE JOB, SEVERAL SPINNERS, ONE LINE.
+#
+# The launcher download is a download, a checksum and (from GitHub) an unpack,
+# each run under a spinner of its own: fetch's, then the caller's, then
+# run_logged's. With a live label every one of them says the job's words,
+# then " · " and the phase (ui_spin_live_say), and counts from the job's start,
+# so the line reads as one thing that is still going:
+#
+#   ⠴ Downloading Exasol launcher v2.5.0 · 96 / 227 MB · 11.2 MB/s (9s)
+#   ⠴ Downloading Exasol launcher v2.5.0 · verifying checksum (19s)
+#
+# Each spinner still clears its line when it ends, so none of these words is
+# ever left on screen: the step's own ✓ line is what stays. A phase takes effect
+# at the next spinner, which is where the words change anyway. No terminal, or
+# a grouped item (its prefix leads the line): nothing changes. ⇄ twins:
+# Start-ExakitSpinnerLive / Set-ExakitSpinnerLiveSay / Set-ExakitSpinnerLiveWatch
+# / Stop-ExakitSpinnerLive in ui.ps1.
+_UI_SPIN_LIVE=''
+_UI_SPIN_LIVE_SAY=''
+_UI_SPIN_LIVE_T0=''
+_UI_SPIN_LIVE_WATCH=''
+_UI_SPIN_LIVE_HEAD=''
+ui_spin_live_begin() {
+    _UI_SPIN_LIVE="$1"; _UI_SPIN_LIVE_SAY=''; _UI_SPIN_LIVE_WATCH=''; _UI_SPIN_LIVE_HEAD=''
+    _UI_SPIN_LIVE_T0="$(date +%s 2>/dev/null || echo 0)"
+}
+# ui_spin_live_say <phase> — the words after " · " ("verifying checksum");
+# empty: the job's words alone.
+ui_spin_live_say() { _UI_SPIN_LIVE_SAY="${1:-}"; }
+# ui_spin_live_watch <file> [<headers>] — the file a download is writing, and
+# the response headers curl writes beside it (curl -D): the spinner shows how
+# much has arrived, of how much, and how fast. No arguments: watch nothing.
+ui_spin_live_watch() { _UI_SPIN_LIVE_WATCH="${1:-}"; _UI_SPIN_LIVE_HEAD="${2:-}"; }
+ui_spin_live_end() {
+    _UI_SPIN_LIVE=''; _UI_SPIN_LIVE_SAY=''; _UI_SPIN_LIVE_T0=''; _UI_SPIN_LIVE_WATCH=''; _UI_SPIN_LIVE_HEAD=''
+}
+# ui_live_total <headers> — the size the server said, from curl's -D file: the
+# last response's Content-Range total (a resumed download), else its
+# Content-Length; empty when the last response is not a 2xx or says neither.
+# Redirects are followed, so only the LAST block counts. Sets _UI_LIVE_TOTAL
+# and prints nothing: the animator calls it, with builtins only, until it
+# answers.
+ui_live_total() {
+    _UI_LIVE_TOTAL=''
+    [ -n "${1:-}" ] && [ -f "$1" ] || return 0
+    _ult_code=''; _ult_len=''; _ult_rng=''
+    while IFS= read -r _ult_l || [ -n "$_ult_l" ]; do
+        _ult_l="${_ult_l%$'\r'}"
+        case "$_ult_l" in
+            HTTP/*)
+                _ult_code="${_ult_l#* }"; _ult_code="${_ult_code%% *}"; _ult_len=''; _ult_rng='' ;;
+            [Cc]ontent-[Ll]ength:*|CONTENT-LENGTH:*)
+                _ult_len="${_ult_l#*:}"; _ult_len="${_ult_len// /}" ;;
+            [Cc]ontent-[Rr]ange:*|CONTENT-RANGE:*)
+                _ult_rng="${_ult_l##*/}"; _ult_rng="${_ult_rng// /}" ;;
+        esac
+    done < "$1"
+    case "$_ult_code" in 2??) ;; *) return 0 ;; esac
+    case "$_ult_rng" in ''|*[!0-9]*) ;; *) _UI_LIVE_TOTAL="$_ult_rng"; return 0 ;; esac
+    [ "$_ult_code" = 200 ] || return 0
+    case "$_ult_len" in ''|*[!0-9]*|0) ;; *) _UI_LIVE_TOTAL="$_ult_len" ;; esac
+    return 0
+}
+# ui_live_text <base> <bytes> <total-bytes> <speed-tenths> — the label while a
+# download runs, in _UI_LIVE_TEXT: "<base> · 96 / 227 MB · 11.2 MB/s"; no total
+# known: "<base> · 96 MB · 11.2 MB/s"; no speed yet: the size alone. Megabytes
+# as macOS Finder counts them: decimal (1 MB = 1,000,000 bytes), whole and
+# rounded; the speed in tenths. ⇄ twin: the same sums in ui.ps1's animator.
+ui_live_text() {
+    _UI_LIVE_TEXT="$1 · $(( ($2 + 500000) / 1000000 ))"
+    [ -z "${3:-}" ] || _UI_LIVE_TEXT="$_UI_LIVE_TEXT / $(( ($3 + 500000) / 1000000 ))"
+    _UI_LIVE_TEXT="$_UI_LIVE_TEXT MB"
+    [ -z "${4:-}" ] || _UI_LIVE_TEXT="$_UI_LIVE_TEXT · $(( $4 / 10 )).$(( $4 % 10 )) MB/s"
+    return 0
+}
+# _ui_live_progress <now> — one look at the download, inside the animator: the
+# file's size, the total once the headers say it, and the speed over the last
+# two whole seconds. Samples are taken at the first look after each second
+# turns, so both ends of the window lag their second by about the same and the
+# speed changes once a second, not every frame. The first, partial second is
+# never a sample. Sets _UI_STEP_LABEL; nothing on disk changes.
+_ui_live_progress() {
+    [ -f "$_usb_watch" ] || return 0
+    _ulp_b=$(( $(wc -c < "$_usb_watch" 2>/dev/null || echo 0) + 0 ))
+    if [ -z "${_ulp_tot:-}" ]; then ui_live_total "${_UI_SPIN_LIVE_HEAD:-}"; _ulp_tot="$_UI_LIVE_TOTAL"; fi
+    if [ -z "${_ulp_sec:-}" ]; then
+        _ulp_sec="$1"
+    elif [ "$1" != "$_ulp_sec" ]; then
+        _ulp_sec="$1"
+        _ulp_at="${_ulp_bt:-}"; _ulp_ab="${_ulp_bb:-}"
+        _ulp_bt="${_ulp_ct:-}"; _ulp_bb="${_ulp_cb:-}"
+        _ulp_ct="$1"; _ulp_cb="$_ulp_b"
+        _ulp_ot="${_ulp_at:-$_ulp_bt}"; _ulp_ob="${_ulp_ab:-$_ulp_bb}"
+        if [ -n "$_ulp_ot" ] && [ "$_ulp_ct" -gt "$_ulp_ot" ]; then
+            _ulp_d=$(( _ulp_cb - _ulp_ob )); [ "$_ulp_d" -ge 0 ] || _ulp_d=0
+            _ulp_dt=$(( _ulp_ct - _ulp_ot ))
+            _ulp_speed=$(( (_ulp_d * 10 + 500000 * _ulp_dt) / (1000000 * _ulp_dt) ))
+        fi
+    fi
+    ui_live_text "$_ulp_base" "$_ulp_b" "${_ulp_tot:-}" "${_ulp_speed:-}"
+    _UI_STEP_LABEL="$_UI_LIVE_TEXT"
+}
+
 # ui_step_start <label> — begin a visible step: an animated spinner in fancy
 # mode, or a plain "> label…" line otherwise. Pair with ui_step_ok/_fail.
 ui_step_start() {
@@ -626,7 +846,14 @@ _ui_step_stop_spinner() {
     wait "$_UI_SPIN_PID" 2>/dev/null
     _UI_SPIN_PID=''
     _UI_SPIN_OWNER=''
-    printf '\r\033[K\033[?25h'                   # clear spinner line, restore cursor
+    # Clear the spinner's line (the bar's two: from its first to the end of the
+    # screen, which is all the bar's), restore the cursor.
+    if [ "${_UI_SPIN_ROWS:-1}" = 2 ]; then
+        printf '\r\033[J\033[?25h'
+    else
+        printf '\r\033[K\033[?25h'
+    fi
+    _UI_SPIN_ROWS=1
     if [ "${_UI_PROGRESS_HELD:-0}" = 1 ]; then
         _UI_PROGRESS_HELD=0
         _ui_input_release
@@ -646,6 +873,7 @@ ui_step_ok() {
     _uiso_detail=''
     [ -n "${2:-}" ] && _uiso_detail=" ${UI_DIM}${2}${UI_RESET}"
     if [ "$UI_FANCY" = 1 ]; then
+        _ui_held_clr
         printf '  %s%s%s %s%s %s(%s)%s\n' \
             "$UI_OK" "$UI_TICK" "$UI_RESET" "$1" "$_uiso_detail" \
             "$UI_DIM" "$(_ui_step_elapsed)" "$UI_RESET"
@@ -658,6 +886,7 @@ ui_step_ok() {
 ui_step_fail() {
     _ui_step_stop_spinner
     if [ "$UI_FANCY" = 1 ]; then
+        _ui_held_clr
         printf '  %s%s%s %s%s\n' \
             "$UI_ERR" "$UI_CROSS" "$UI_RESET" "$1" "${2:+ ${UI_DIM}$2${UI_RESET}}"
     else
@@ -668,7 +897,7 @@ ui_step_fail() {
 # Restore the cursor if we died mid-spin. NOT wired to a trap here on
 # purpose: the installer owns `trap ... EXIT` (exakit_on_failure), which
 # calls this itself, so a trap here would clobber the installer's cleanup.
-ui_restore_cursor() { ui_mouse_off; [ "$UI_FANCY" = 1 ] && printf '\033[?25h'; _ui_input_release; return 0; }
+ui_restore_cursor() { ui_mouse_off; [ "$UI_FANCY" = 1 ] && printf '\033[?25h'; _ui_input_release_all; return 0; }
 
 # _ui_interrupted <INT|TERM> <prefix> — Ctrl-C (or TERM) while a menu or a live
 # table owns the terminal: mouse reporting off, the cursor back, the saved
@@ -705,11 +934,12 @@ _ui_interrupted() {
 # release report, or the terminal's answer to _ui_cursor_ask, can arrive while
 # a frame is being drawn, and the terminal would echo it there as
 # "^[[<0;8;27m". The menu's own hold is released when the mouse goes off; a
-# hold someone else took is left alone.
+# hold someone else took is left alone (a step's: the menu sets its own mode on
+# top of that hold itself, _ui_input_menu_begin).
 ui_mouse_on() {
     [ "${UI_FANCY:-0}" = 1 ] && [ "${EXAKIT_NO_MOUSE:-0}" != 1 ] || return 0
     if [ -z "${_UI_STTY_SAVED:-}" ] && [ "${_UI_MOUSE_HELD:-0}" != 1 ]; then
-        _ui_input_hold
+        _ui_input_hold "$_UI_MENU_FLAGS"
         [ -n "${_UI_STTY_SAVED:-}" ] && _UI_MOUSE_HELD=1
     fi
     printf '\033[?1000h\033[?1006h'
@@ -728,6 +958,7 @@ ui_mouse_off() {
         _UI_MOUSE_HELD=0
         [ -n "${_UI_STTY_SAVED:-}" ] && stty "$_UI_STTY_SAVED" < "$_UI_STTY_DEV" 2>/dev/null
         _UI_STTY_SAVED=''
+        _UI_STTY_MODE=''
     fi
     return 0
 }
@@ -890,37 +1121,248 @@ _ui_click_row() {
     return 0
 }
 
-# _ui_input_hold / _ui_input_release — while a table animates, the keys a reader
-# types are not echoed, and when it ends they are thrown away. An Enter echoed
+# _ui_input_hold / _ui_input_release — while a table animates, an Enter a reader
+# types moves no line, and when it ends the keys are thrown away. An Enter echoed
 # under a live table moved the cursor down a line; the next frame then drew one
 # line too low and left the last one stacked above it. A key typed meanwhile
 # could also answer the NEXT question on its own. Only the terminal the kit is
 # talking to (/dev/tty) is touched, and only when there is one.
+#
+# NO KEY ICON, NOTHING ECHOED (_UI_HOLD_FLAGS): iTerm2 and Terminal show a key
+# (password) icon at the cursor while echo is off in canonical (line) mode, and
+# a hold lasts a whole step. The hold turns echo off with canonical mode off
+# too, as a menu does (_UI_MENU_FLAGS), the state that shows no icon: a key
+# typed while a step works is not echoed at all, so an Enter moves no line and
+# an arrow does not move the cursor into the lines above (echoed as the escape
+# sequence it is, the next frames painted over the step's earlier lines; echoed
+# as "^M" or "^[[A" text, it could wrap a full-width line and stack it), and
+# the drain drops it. ICRNL stays on, so a command that reads a line from the
+# terminal under the hold still ends it on Enter. A menu or a page sets the
+# same mode (_ui_input_menu_begin) and puts back what it found.
+# Hidden answers turn echo off themselves (exakit_read_hidden).
+#
+# A STEP HOLDS THEM TOO, from its heading on (ui_input_step_hold): the Enters
+# typed while a step downloads, deploys or loads were echoed between the
+# spinner's frames (one spinner line under another) and stayed queued until a
+# question took them as its answer, unseen. Every question drops what is
+# waiting before it reads (_ui_input_pause, and _ui_input_drain for a menu),
+# so a key counts only once its question is on screen.
 _UI_STTY_SAVED=''
 _UI_STTY_DEV=''
+_UI_STTY_MODE=''
+# The shell that took the hold ("$$.$BASH_SUBSHELL", as _UI_SPIN_OWNER): only it
+# gives the terminal back. A subshell that inherited the hold and ends (a soft
+# step's item that dies) drops the keys and leaves the hold on.
+_UI_STTY_OWNER=''
+_UI_STEP_HELD=0
+_UI_INPUT_PAUSED=0
+_UI_MENU_STTY=''
+_UI_MENU_DEPTH=0
+_UI_HOLD_FLAGS='-echo -icanon min 1 time 0'
+# A menu reads key by key: echo off, and canonical mode off with it, because the
+# key icon shows only while echo is off in canonical (line) mode. The menu's
+# reads (read -n 1) set their own mode and put this one back.
+_UI_MENU_FLAGS='-echo -icanon min 1 time 0'
+# _ui_input_dev — the terminal the reader types into, into _UI_IN_DEV: stdin
+# when it is one, else /dev/tty (an installer piped from curl reads its answers
+# there). Returns 1 when there is none: nothing is touched and nothing is said.
+_ui_input_dev() {
+    if [ -t 0 ]; then
+        _UI_IN_DEV=/dev/stdin
+    elif (: < /dev/tty) 2>/dev/null; then
+        _UI_IN_DEV=/dev/tty
+    else
+        _UI_IN_DEV=''
+        return 1
+    fi
+    return 0
+}
+# _ui_input_hold [<stty flags>] — the flags default to _UI_HOLD_FLAGS;
+# a menu passes _UI_MENU_FLAGS. _ui_input_resume puts the same flags back.
 _ui_input_hold() {
     [ -z "$_UI_STTY_SAVED" ] || return 0
-    # The terminal the reader types into: stdin when it is one, else /dev/tty
-    # (an installer piped from curl reads its answers there).
-    if [ -t 0 ]; then
-        _UI_STTY_DEV=/dev/stdin
-    elif (: < /dev/tty) 2>/dev/null; then
-        _UI_STTY_DEV=/dev/tty
+    _ui_input_dev || return 0
+    _UI_STTY_DEV="$_UI_IN_DEV"
+    _UI_STTY_SAVED="$(stty -g < "$_UI_STTY_DEV" 2>/dev/null)" || { _UI_STTY_SAVED=''; return 0; }
+    _UI_STTY_MODE="${1:-$_UI_HOLD_FLAGS}"
+    _UI_STTY_OWNER="$$.${BASH_SUBSHELL:-0}"
+    # Unquoted on purpose: the flags are separate words.
+    stty $_UI_STTY_MODE < "$_UI_STTY_DEV" 2>/dev/null || true
+    return 0
+}
+# _ui_input_drain [<terminal>] — whatever was typed and not yet read is read
+# without waiting for more, and dropped. The terminal is left as it was found,
+# held or not. ⇄ twin: Clear-ExakitKeyBuffer in ui.ps1 (the console echoes
+# nothing while nothing reads, so the drain is all the Windows side needs).
+_ui_input_drain() {
+    if [ -n "${1:-}" ]; then
+        _UI_IN_DEV="$1"
     else
+        _ui_input_dev || return 0
+    fi
+    _uid_now="$(stty -g < "$_UI_IN_DEV" 2>/dev/null)" || return 0
+    [ -n "$_uid_now" ] || return 0
+    if stty -icanon min 0 time 0 < "$_UI_IN_DEV" 2>/dev/null; then
+        dd if="$_UI_IN_DEV" of=/dev/null bs=4096 count=1 2>/dev/null || true
+    fi
+    stty "$_uid_now" < "$_UI_IN_DEV" 2>/dev/null || true
+    return 0
+}
+# _ui_input_flush <terminal> — everything typed and not yet read is discarded,
+# a line the terminal already finished included (tcflush TCIFLUSH, through
+# perl's POSIX module), whatever its mode. With no perl, or no terminal to
+# flush, it drains (_ui_input_drain).
+_ui_input_flush() {
+    if command -v perl >/dev/null 2>&1 \
+        && perl -MPOSIX -e 'POSIX::tcflush(0, POSIX::TCIFLUSH()) or exit 1' < "$1" 2>/dev/null; then
         return 0
     fi
-    _UI_STTY_SAVED="$(stty -g < "$_UI_STTY_DEV" 2>/dev/null)" || { _UI_STTY_SAVED=''; return 0; }
-    stty -echo < "$_UI_STTY_DEV" 2>/dev/null || true
-    return 0
+    _ui_input_drain "$1"
 }
 _ui_input_release() {
     [ -n "${_UI_STTY_SAVED:-}" ] || return 0
+    # A hold taken on standard input, released while it is no longer the
+    # terminal (an EXIT trap firing in a function run_logged runs < /dev/null,
+    # LNX-05): the terminal is reached through /dev/tty, when it opens.
+    if [ "$_UI_STTY_DEV" = /dev/stdin ] && [ ! -t 0 ] && (: < /dev/tty) 2>/dev/null; then
+        _UI_STTY_DEV=/dev/tty
+    fi
     # Whatever was typed meanwhile is read without waiting for more, and dropped.
-    if stty -icanon min 0 time 0 < "$_UI_STTY_DEV" 2>/dev/null; then
-        dd if="$_UI_STTY_DEV" of=/dev/null bs=4096 count=1 2>/dev/null || true
+    _ui_input_drain "$_UI_STTY_DEV"
+    # A step's hold outlives the table or bar inside it: the keys are dropped
+    # and the hold stays, until the run ends (_ui_input_release_all).
+    [ "${_UI_STEP_HELD:-0}" = 1 ] && return 0
+    if [ -n "${_UI_STTY_OWNER:-}" ] && [ "$_UI_STTY_OWNER" != "$$.${BASH_SUBSHELL:-0}" ]; then
+        # Another shell's hold (_UI_STTY_OWNER): it stays. A question or a
+        # menu this shell had lifted it for gets the hold's flags back.
+        if [ "${_UI_INPUT_PAUSED:-0}" = 1 ] || [ -n "${_UI_MENU_STTY:-}" ]; then
+            stty ${_UI_STTY_MODE:-$_UI_HOLD_FLAGS} < "$_UI_STTY_DEV" 2>/dev/null || true
+        fi
+        return 0
     fi
     stty "$_UI_STTY_SAVED" < "$_UI_STTY_DEV" 2>/dev/null || true
     _UI_STTY_SAVED=''
+    _UI_STTY_MODE=''
+    _UI_STTY_OWNER=''
+    _UI_INPUT_PAUSED=0
+    return 0
+}
+# _ui_input_release_all — every hold let go, a step's too: the end of the run,
+# a failure, Ctrl-C. ui_restore_cursor calls it, so the installer's EXIT trap
+# does.
+_ui_input_release_all() {
+    _UI_STEP_HELD=0
+    _UI_MENU_STTY=''
+    _UI_MENU_DEPTH=0
+    _ui_input_release
+}
+
+# _ui_held_clr [<fd>] — "\r\033[K" when a hold is on, the terminal is fancy
+# and <fd> (1 unless given) is a terminal: a line printed during a step starts
+# by wiping whatever is left on the cursor's line.
+# Prints nothing otherwise, so a captured or logged line never carries it.
+_ui_held_clr() {
+    [ -n "${_UI_STTY_SAVED:-}" ] && [ "${_UI_INPUT_PAUSED:-0}" != 1 ] && [ "${UI_FANCY:-0}" = 1 ] || return 0
+    [ -t "${1:-1}" ] || return 0
+    printf '\r\033[K'
+    return 0
+}
+
+# _ui_input_menu_begin / _ui_input_menu_end — a menu or a page reads key by key
+# under a step's hold: the menu's mode (_UI_MENU_FLAGS: echo off, so an arrow
+# typed while a frame is drawn is not echoed as the cursor movement it is) for
+# as long as it is up, and the state it found comes back when it ends. No hold, or
+# one lifted for a question: nothing is changed.
+# A menu opened from a menu (the connect question's guide pager) nests: only the
+# outermost one changes the terminal and puts it back.
+_ui_input_menu_begin() {
+    _UI_MENU_DEPTH=$(( ${_UI_MENU_DEPTH:-0} + 1 ))
+    [ "$_UI_MENU_DEPTH" -eq 1 ] || return 0
+    [ -n "${_UI_STTY_SAVED:-}" ] && [ "${_UI_INPUT_PAUSED:-0}" != 1 ] || return 0
+    _UI_MENU_STTY="$(stty -g < "$_UI_STTY_DEV" 2>/dev/null)" || { _UI_MENU_STTY=''; return 0; }
+    stty $_UI_MENU_FLAGS < "$_UI_STTY_DEV" 2>/dev/null || true
+    return 0
+}
+_ui_input_menu_end() {
+    [ "${_UI_MENU_DEPTH:-0}" -gt 0 ] && _UI_MENU_DEPTH=$(( _UI_MENU_DEPTH - 1 ))
+    [ "${_UI_MENU_DEPTH:-0}" -eq 0 ] || return 0
+    [ -n "${_UI_MENU_STTY:-}" ] || return 0
+    stty "$_UI_MENU_STTY" < "$_UI_STTY_DEV" 2>/dev/null || true
+    _UI_MENU_STTY=''
+    return 0
+}
+
+# ui_input_step_hold — a step begins (its heading): from here an Enter typed
+# while it works moves no line, and the keys are not kept. Each question in
+# between reads with the terminal's own mode (_ui_input_pause). The hold ends
+# with the run: the shell's EXIT trap gives the terminal back however the run
+# ends (_ui_input_exit_guard). Already held: the hold's flags are put back, in
+# case a subshell that died gave the terminal back on its way out.
+ui_input_step_hold() {
+    if [ "${_UI_STEP_HELD:-0}" = 1 ]; then
+        if [ -n "${_UI_STTY_SAVED:-}" ] && [ "${_UI_INPUT_PAUSED:-0}" != 1 ]; then
+            stty ${_UI_STTY_MODE:-$_UI_HOLD_FLAGS} < "$_UI_STTY_DEV" 2>/dev/null || true
+        fi
+        return 0
+    fi
+    _ui_input_hold
+    [ -n "${_UI_STTY_SAVED:-}" ] || return 0
+    _UI_STEP_HELD=1
+    _ui_input_exit_guard
+    return 0
+}
+
+# _ui_input_exit_guard — make sure THIS shell's EXIT trap lets go of the hold:
+# the installer's own (exakit_on_failure) already does; any other trap gets it
+# in front of its own command; none gets one. bash runs the EXIT trap on Ctrl-C
+# and on a TERM sent to the shell alone. A TERM sent to the whole process group
+# (kill %1) reaches the spinner and the command at the same time, and bash 3.2
+# then often dies without running its EXIT trap (MAC-08), so with no TERM trap
+# set one lets go of the hold itself and exits 143 (the EXIT trap still runs on
+# that exit). A TERM trap already set is kept as it is. A subshell's traps are
+# its own, so a hold taken in a subshell is guarded there.
+_ui_input_exit_guard() {
+    [ -n "$(trap -p TERM)" ] || trap '_ui_input_release_all; exit 143' TERM
+    _uieg_trap="$(trap -p EXIT)"
+    case "$_uieg_trap" in
+        *_ui_input_release_all*|*ui_restore_cursor*|*exakit_on_failure*) ;;
+        '') trap 'ui_table_abort; _ui_input_release_all' EXIT ;;
+        *)
+            # "trap -- '<command>' EXIT": the command is the third word.
+            eval "set -- $_uieg_trap"
+            trap -- "_ui_input_release_all; $3" EXIT
+            ;;
+    esac
+    return 0
+}
+
+# _ui_input_pause — a question is about to read its answer, or a command that
+# may ask on the terminal (sudo, a full-screen picker) is about to run: what
+# was typed before it is dropped, and a hold is lifted so the answer shows as
+# it is typed and Enter ends it.
+# _ui_input_resume puts the hold back once the answer is in. With no hold the
+# keys are dropped all the same, and the terminal is not changed.
+# Line mode comes back first, then what is waiting is flushed (LNX-06): keys
+# typed between a drain and the switch were turned into a finished line by it
+# (Linux n_tty, BSD PENDIN), and an Enter there answered the question with its
+# default.
+_ui_input_pause() {
+    if [ -n "${_UI_STTY_SAVED:-}" ]; then
+        stty "$_UI_STTY_SAVED" < "$_UI_STTY_DEV" 2>/dev/null || true
+        _ui_input_flush "$_UI_STTY_DEV"
+        _UI_INPUT_PAUSED=1
+    else
+        _ui_input_drain
+    fi
+    return 0
+}
+_ui_input_resume() {
+    [ "${_UI_INPUT_PAUSED:-0}" = 1 ] || return 0
+    _UI_INPUT_PAUSED=0
+    [ -n "${_UI_STTY_SAVED:-}" ] || return 0
+    stty ${_UI_STTY_MODE:-$_UI_HOLD_FLAGS} < "$_UI_STTY_DEV" 2>/dev/null || true
+    # A question asked from inside a menu: the menu goes on in its own mode.
+    [ -z "${_UI_MENU_STTY:-}" ] || stty $_UI_MENU_FLAGS < "$_UI_STTY_DEV" 2>/dev/null || true
     return 0
 }
 
@@ -1147,12 +1589,17 @@ ui_progress_begin() {
         _ui_step_stop_spinner
     fi
     printf '\033[?25l'
-    # Keys typed while the bar animates are neither echoed nor kept: an Enter
+    # Keys typed while the bar animates move no line and are not kept: an Enter
     # moved the cursor down a line and every redraw after it landed there, one
     # bar under another. Only a hold this bar took is released when it stops.
+    # Its EXIT trap gives the terminal back as a step's does (LNX-04): Ctrl-C
+    # during exakit data-load's bar left echo and line mode off.
     if [ -z "${_UI_STTY_SAVED:-}" ]; then
         _ui_input_hold
-        [ -n "${_UI_STTY_SAVED:-}" ] && _UI_PROGRESS_HELD=1
+        if [ -n "${_UI_STTY_SAVED:-}" ]; then
+            _UI_PROGRESS_HELD=1
+            _ui_input_exit_guard
+        fi
     fi
     ui_progress_animate "$1" "$2" 2>/dev/null &    # stopped by SIGTERM: see ui_spin_begin
     _UI_SPIN_PID=$!
@@ -2085,14 +2532,14 @@ ui_table_redraw() {
         # would only show that gap more often; not clearing removes it.
         if [ "$_utd_prev" = "$UI_TABLE_LINES" ] && \
            [ "${_UI_TABLE_PREV_INNER:-}" = "$UI_TABLE_INNER" ]; then
-            printf '\r\033[%dA%s\n' "$_utd_prev" "$UI_TABLE_FRAME"
+            printf '\r\033[%dA%s\n\033[K' "$_utd_prev" "$UI_TABLE_FRAME"
         else
             # The geometry moved -- a resize, or the first frame after the
             # selection menu. Now there IS old content to erase.
-            printf '\r\033[%dA\033[0J%s\n' "$_utd_prev" "$UI_TABLE_FRAME"
+            printf '\r\033[%dA\033[0J%s\n\033[K' "$_utd_prev" "$UI_TABLE_FRAME"
         fi
     else
-        printf '\r%s\n' "$UI_TABLE_FRAME"
+        printf '\r%s\n\033[K' "$UI_TABLE_FRAME"
     fi
     _UI_TABLE_PREV_INNER="$UI_TABLE_INNER"
     return 0
@@ -2199,7 +2646,7 @@ ui_table_begin() {
         _ui_step_stop_spinner
     fi
     printf '\033[?25l'
-    # Keys typed while it animates are neither echoed nor kept (_ui_input_hold).
+    # Keys typed while it animates move no line and are not kept (_ui_input_hold).
     _ui_input_hold
     # How many lines are ALREADY on screen. The selection phase leaves its table
     # drawn, and the first frame has to overwrite it rather than print a second
@@ -2329,6 +2776,7 @@ ui_table_detach() {
     # table ends; a subshell restoring them on its way out would echo keys under
     # the table that is still animating.
     _UI_STTY_SAVED=''
+    _UI_STTY_MODE=''
     _UI_SPIN_PID=''
     _UI_SPIN_NESTED=0
     _UI_SPIN_OWNER=''
@@ -2342,14 +2790,26 @@ ui_table_detach() {
 
 # ui_animation_stop — stop whatever this shell is animating, table or spinner,
 # before printing something the reader must not lose. die() calls this first for
-# exactly that reason.
+# exactly that reason. A step's hold outlives it (MAC-06): a step that goes on
+# after a warning (one AI client's MCP entry not written) still holds the keys,
+# and only the end of the run gives the terminal back (_ui_input_release_all,
+# from the EXIT trap). A hold the table or the bar took ends with it.
 ui_animation_stop() {
     if [ -n "${_UI_TABLE_ACTIVE:-}" ]; then
-        ui_table_abort
+        # ui_table_abort, less its ui_restore_cursor, which ends every hold.
+        _uas_state="$_UI_TABLE_ACTIVE"
+        _UI_TABLE_ACTIVE=''
+        ui_table_end "$_uas_state"
     else
         ui_spin_end 2>/dev/null || true
     fi
-    ui_restore_cursor
+    ui_mouse_off
+    [ "$UI_FANCY" = 1 ] && printf '\033[?25h'
+    if [ "${_UI_STEP_HELD:-0}" = 1 ]; then
+        _ui_input_release
+    else
+        _ui_input_release_all
+    fi
     return 0
 }
 
@@ -2483,6 +2943,9 @@ ui_table_menu() {
     _UI_MENU_PREV_INT="$(trap -p INT)"; _UI_MENU_PREV_TERM="$(trap -p TERM)"
     trap '_ui_interrupted INT _UI_MENU_PREV' INT
     trap '_ui_interrupted TERM _UI_MENU_PREV' TERM
+    # Only keys pressed once the table is up answer it (_ui_input_drain).
+    _ui_input_drain
+    _ui_input_menu_begin
     # A click ticks or unticks the row under it, like Space; Enter still confirms.
     ui_mouse_on
     # Normally nothing of this table is on screen yet; a re-ask says otherwise.
@@ -2615,6 +3078,7 @@ ui_table_menu() {
         fi
     done
     ui_mouse_off
+    _ui_input_menu_end
     if [ -n "$_UI_MENU_PREV_INT" ]; then eval "$_UI_MENU_PREV_INT"; else trap - INT; fi
     if [ -n "$_UI_MENU_PREV_TERM" ]; then eval "$_UI_MENU_PREV_TERM"; else trap - TERM; fi
     # Redraw once without the pointer or the hint: the selection is made, and
@@ -2687,6 +3151,9 @@ ui_pick_menu() {
     trap '_ui_interrupted INT _UI_MENU_PREV' INT
     trap '_ui_interrupted TERM _UI_MENU_PREV' TERM
     _upm_drawn=0
+    # Only keys pressed once the menu is up answer it (_ui_input_drain).
+    _ui_input_drain
+    _ui_input_menu_begin
     while :; do
         _upm_frame=""; _upm_lines=0
         if [ -n "$_upm_title" ]; then
@@ -2746,6 +3213,7 @@ ui_pick_menu() {
     done
     # The hint goes: the choice is made. The rows stay, as a record of it.
     printf '\033[1A\033[0J'
+    _ui_input_menu_end
     if [ -n "$_UI_MENU_PREV_INT" ]; then eval "$_UI_MENU_PREV_INT"; else trap - INT; fi
     if [ -n "$_UI_MENU_PREV_TERM" ]; then eval "$_UI_MENU_PREV_TERM"; else trap - TERM; fi
     return 0
@@ -2781,6 +3249,59 @@ ui_open_url() {
     fi
     command -v xdg-open >/dev/null 2>&1 || return 1
     ( xdg-open "$1" >/dev/null 2>&1 < /dev/null & ) 2>/dev/null
+    return 0
+}
+
+# ui_alt_screen_enter — a command that draws one screen at a time (exakit
+# source at a terminal) takes the terminal's alternate screen, as less does:
+# what it draws there goes when it leaves (ui_alt_screen_leave), and the screen
+# the person had comes back as it was. EXAKIT_NO_ALTSCREEN=1, or a terminal
+# without one (TERM linux, vt100...), only clears the window. Returns 1, with
+# nothing done, when it is held already: only the caller that took it leaves
+# it. While it is held EXAKIT_ALT_SCREEN_HELD=1 is exported, so what runs
+# inside knows: the reader (ui_pager) then clears the window instead of
+# switching screens, because a second switch would end the first. The shell's
+# EXIT trap leaves it too, so Ctrl-C, a failure or any exit gives the screen
+# back. ⇄ twin: Enter-ExakitAltScreen in ui.ps1.
+ui_alt_screen_enter() {
+    [ "${EXAKIT_ALT_SCREEN_HELD:-0}" = 1 ] && return 1
+    _UI_ALT_REAL=1
+    [ "${EXAKIT_NO_ALTSCREEN:-0}" = 1 ] && _UI_ALT_REAL=0
+    case "${TERM:-}" in linux|dumb|vt52|vt100|vt102|vt220|cons25) _UI_ALT_REAL=0 ;; esac
+    EXAKIT_ALT_SCREEN_HELD=1; export EXAKIT_ALT_SCREEN_HELD
+    # The shell that took it, by its process: a subshell run inside (an
+    # action) can see this EXIT trap (bash 4 and later) but never leaves it.
+    _UI_ALT_OWNER="${BASHPID:-$$}"
+    _uase_trap="$(trap -p EXIT)"
+    case "$_uase_trap" in
+        *ui_alt_screen_leave*) ;;
+        '') trap 'ui_alt_screen_leave' EXIT ;;
+        *)
+            # "trap -- '<command>' EXIT": the command is the third word.
+            eval "set -- $_uase_trap"
+            trap -- "ui_alt_screen_leave; $3" EXIT
+            ;;
+    esac
+    [ "$_UI_ALT_REAL" = 1 ] && printf '\033[?1049h'
+    ui_screen_clear
+    return 0
+}
+
+# ui_screen_clear — the next screen starts on a clean one: cursor home and
+# clear. Never a saved cursor position (ESC 7 / ESC [s), which some terminals
+# ignore. ⇄ twin: Clear-ExakitScreen in ui.ps1.
+ui_screen_clear() { printf '\033[H\033[2J'; }
+
+# ui_alt_screen_leave — the alternate screen ui_alt_screen_enter took is left
+# and the person's screen is back, the cursor shown. Nothing when this shell
+# does not hold it, so it is safe to call on every way out.
+# ⇄ twin: Exit-ExakitAltScreen in ui.ps1.
+ui_alt_screen_leave() {
+    [ -n "${_UI_ALT_OWNER:-}" ] && [ "$_UI_ALT_OWNER" = "${BASHPID:-$$}" ] || return 0
+    _UI_ALT_OWNER=""
+    unset EXAKIT_ALT_SCREEN_HELD
+    [ "${_UI_ALT_REAL:-0}" = 1 ] && printf '\033[?1049l'
+    printf '\033[?25h'
     return 0
 }
 
@@ -2828,6 +3349,9 @@ ui_pager() {
     _UI_PAGER_ALT=1
     [ "${EXAKIT_NO_ALTSCREEN:-0}" = 1 ] && _UI_PAGER_ALT=0
     case "${TERM:-}" in linux|dumb|vt52|vt100|vt102|vt220|cons25) _UI_PAGER_ALT=0 ;; esac
+    # Inside a command that holds the alternate screen (ui_alt_screen_enter):
+    # cleared, not switched, so leaving the reader does not end that screen.
+    [ "${EXAKIT_ALT_SCREEN_HELD:-0}" = 1 ] && _UI_PAGER_ALT=0
     _UI_PAGER_PREV_INT="$(trap -p INT)"; _UI_PAGER_PREV_TERM="$(trap -p TERM)"
     trap '_ui_pager_interrupted INT' INT
     trap '_ui_pager_interrupted TERM' TERM
@@ -2835,6 +3359,9 @@ ui_pager() {
     if [ "$_UI_PAGER_ALT" = 1 ]; then printf '\033[?1049h\033[2J\033[H\033[?25l'
     else printf '\033[2J\033[H\033[?25l'; fi
     _upg_top=0; _upg_note=""
+    # Only keys pressed once the page is up move it (_ui_input_drain).
+    _ui_input_drain
+    _ui_input_menu_begin
     while :; do
         _upg_cols="$(_ui_term_cols)"
         if [ -t 0 ]; then set -- $(stty size 2>/dev/null || true)
@@ -2926,6 +3453,7 @@ ui_pager() {
         esac
     done
     _ui_pager_leave
+    _ui_input_menu_end
     if [ -n "$_UI_PAGER_PREV_INT" ]; then eval "$_UI_PAGER_PREV_INT"; else trap - INT; fi
     if [ -n "$_UI_PAGER_PREV_TERM" ]; then eval "$_UI_PAGER_PREV_TERM"; else trap - TERM; fi
     return 0

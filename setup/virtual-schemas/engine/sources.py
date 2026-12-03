@@ -18,6 +18,7 @@ import json
 import os
 import re
 import time
+import unicodedata
 
 
 def _load_core_state():
@@ -31,9 +32,47 @@ def _load_core_state():
 
 core_state = _load_core_state()
 
-NAME = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+# A source's name: lower case letters, digits and _, at most 40, a letter or a
+# digit first. The database objects always carry a prefix (VS_<NAME>,
+# EXAKIT_SRC_<NAME>, plan.objects), so a digit first is a valid identifier there.
+NAME = re.compile(r"^[a-z0-9][a-z0-9_]{0,39}$")
+NAME_MAX = 40
+# The example every name message gives.
+NAME_EXAMPLE = "sales"
 STATUSES = ("ready", "failed", "auth-failed", "unreachable", "tls-failed", "dns-failed",
             "expired", "disconnected", "empty", "unknown")
+
+
+def fixed_name(typed):
+    """A typed name made a valid one, or "" when nothing usable is left.
+
+    Trimmed and lower case, accents folded to ASCII (unicodedata NFKD, what is
+    still not ASCII dropped), every run of other characters one _, no _ at
+    either end, at most NAME_MAX: "My-DB" is my_db, "ventes-\u00e9t\u00e9" ventes_ete,
+    "2024-sales" 2024_sales, "!!!" nothing. The form takes the result as the
+    name and shows it; a name given on the command line is refused with it
+    (name_refusal), never changed behind the caller's back."""
+    text = unicodedata.normalize("NFKD", str(typed or "").strip())
+    text = text.encode("ascii", "ignore").decode("ascii").lower()
+    text = re.sub(r"[^a-z0-9]+", "_", text).strip("_")
+    return text[:NAME_MAX].rstrip("_")
+
+
+def no_usable_name():
+    """What is said when a typed name has nothing a name can be made of."""
+    return "Use at least one letter or digit, for example %s." % NAME_EXAMPLE
+
+
+def name_refusal(given):
+    """Why a name given on the command line (or to the draft) is not taken,
+    with the name that would be: None when it is valid. Never fixed silently
+    there: a script that names a source must get the name it gave."""
+    if NAME.match(given or ""):
+        return None
+    fixed = fixed_name(given)
+    if not fixed:
+        return no_usable_name()
+    return "%s is not a valid name. Use %s." % (given, fixed)
 
 
 class SourceError(Exception):

@@ -134,6 +134,19 @@ Check "inputs for unity+s3: the storage secret flagged, after the token" "secret
 $r = Invoke-ExakitVsEngine -Arguments @("paste", "pg", "--base64") -Secret "jdbc:postgresql://h/db?user=r&password=Abc&Xyz9"
 Check "paste through the bridge: a password's unencoded & leaks no name" $false (($r.Lines -join "`n").Contains("Xyz9"))
 Check "...the string comes back masked by the engine, the password and its unencoded tail hidden" "jdbc:postgresql://h/db?user=r&password=****&****" (Get-ExakitVsResultOf $r.Lines).masked
+# The form's MongoDB URI question, as Read-ExakitVsTuiField asks it: Atlas's
+# string copied as it is is kept without user:password@, nothing of it used,
+# and the note the form keeps under its panel comes with it.
+$r = Invoke-ExakitVsEngine -Arguments @("field", "mongodb", "uri", "--base64") -Secret "mongodb+srv://<db_username>:<db_password>@cluster0.38l1xcg.mongodb.net/"
+$res = Get-ExakitVsResultOf $r.Lines
+Check "field: a MongoDB URI with Atlas's placeholders is kept without them" "0 mongodb+srv://cluster0.38l1xcg.mongodb.net/" ("{0} {1}" -f $r.Code, $res.value)
+Check "...with the note the form shows" "The user and password were taken out of the URI. Give them below." $res.note
+$r = Invoke-ExakitVsEngine -Arguments @("field", "mongodb", "uri", "--base64") -Secret "mongodb://reader:Mg-s3cret-9@h1.example.com:27017/films?authSource=admin"
+$res = Get-ExakitVsResultOf $r.Lines
+Check "...a real user and password too, the path and query kept" "mongodb://h1.example.com:27017/films?authSource=admin" $res.value
+Check "...neither of them in the answer" "False False" ("{0} {1}" -f ($r.Lines -join "`n").Contains("reader"), ($r.Lines -join "`n").Contains("Mg-s3cret-9"))
+$r = Invoke-ExakitVsEngine -Arguments @("field", "mongodb", "uri", "--base64") -Secret "mongodb+srv://cluster0.example.net/"
+Check "...a URI without them: as it was, no note" "mongodb+srv://cluster0.example.net/ False" ("{0} {1}" -f (Get-ExakitVsResultOf $r.Lines).value, [bool](Get-ExakitVsResultOf $r.Lines).PSObject.Properties["note"])
 # Where this computer is follows the deployment's engine: the engine reads the
 # kit's record (runtime.engine) under --kit-home, which this bridge passes.
 $engineRecord = Join-Path $home2 "manifest.json"
@@ -730,7 +743,7 @@ function Invoke-FormChild([string[]]$Answers, [string]$PlanFail = "") {
 function Row([string]$Label, [string]$Value) { return ($Label.PadRight(34) + "  " + $Value) }
 # Enter on the required name is refused; on the optional schema it takes the
 # default, on the optional CA it leaves it empty; 3 asks the port again.
-Invoke-FormChild @("postgres://reader@pg.example.com:5433/sales", "", "psform", "", "", $env:FORM_SECRET, "", "", "3", "5432", "")
+Invoke-FormChild @("postgres://reader@pg.example.com:5433/sales", "", "!!!", "PsForm", "", "", $env:FORM_SECRET, "", "", "3", "5432", "")
 Check "the first question is the connection string, read hidden" "HIDDEN Connection string (hidden) - paste + Enter, or Enter alone for the fields" $script:formAsked[0]
 Check "...its hint says what to paste" $true $script:formOut.Contains("Paste the source's connection string, for example:")
 Check "...then one form per line, indented under the text" $true $script:formOut.Contains("        jdbc:postgresql://host:5432/db`n        postgres://user@host:5432/db`n        host[:port][/database]")
@@ -743,7 +756,10 @@ Check "...no star on an optional one" $false $script:formOut.Contains("Port *")
 Check "...one legend line in the box says what the star means" $true $script:formOut.Contains("|     * required ")
 Check "...and the words are gone" $false ($script:formOut.Contains("(required)") -or $script:formOut.Contains("(optional)"))
 Check "the question ends in the star too" $true ($script:formAsked -contains "ASK Name (alias) for this connection *")
-Check "...an empty required answer is refused, in one line" $true $script:formOut.Contains("Name (alias) for this connection is required")
+Check "...an empty name is refused, in one line, with an example" $true $script:formOut.Contains("Give the connection a name (alias), for example sales.")
+Check "...a name with nothing usable in it is refused" $true $script:formOut.Contains("Use at least one letter or digit, for example sales.")
+Check "...a name typed in capitals is made a valid one, and that is said under the panel" $true $script:formOut.Contains("    Saved as psform (from PsForm).")
+Check "...the panel holds the name it became" $true $script:formOut.Contains((Row "Name (alias) for this connection *" "psform"))
 Check "...an optional one shows the default Enter takes, no star" $true ($script:formAsked -contains "ASK Schema [public]")
 Check "the fields the string filled are marked" $true $script:formOut.Contains((Row "Host name or address *" "pg.example.com (from the string)"))
 Check "...and not asked" 0 @($script:formAsked | Where-Object { $_ -like "*Host name or address*" }).Count
@@ -851,7 +867,18 @@ Check "a refusal naming host goes to host" 1 (Find-ExakitVsTuiNamed -Form $named
 Check "...one naming ca and tls opens the summary" -2 (Find-ExakitVsTuiNamed -Form $named -Text "ca is used to verify the server, so it needs tls=verify (not require)")
 Check "...Port is not in report or export" -1 (Find-ExakitVsTuiNamed -Form $named -Text "the report could not be exported")
 Check "...a label counts when no name does, as a whole word in any case" 6 (Find-ExakitVsTuiNamed -Form $named -Text "the username may not read this")
-Check "...the source name is named as such, not by the bare word name" 0 (Find-ExakitVsTuiNamed -Form $named -Text "the source name must be lower case")
+Check "...the source name is named as such, not by the bare word name" 0 (Find-ExakitVsTuiNamed -Form $named -Text "the source name is taken")
+Check "...and by the refusal of a --name that is not one" 0 (Find-ExakitVsTuiNamed -Form $named -Text "My-DB is not a valid name. Use my_db.")
+Check "...or has nothing usable in it" 0 (Find-ExakitVsTuiNamed -Form $named -Text "Use at least one letter or digit, for example sales.")
+# The names in a name message: the kit's green (UiAccent, as a command the
+# reader may type) where there is colour, plain where there is none, never quoted.
+$keep = @($script:UiAccent, $script:UiReset, $script:UiDim)
+$script:UiAccent = "<G>"; $script:UiReset = "<R>"; $script:UiDim = "<D>"
+Check "colour: the source name green wherever it stands as a word" "A source named <G>my_db<R> already exists (snowflake). Remove it with exakit source remove <G>my_db<R>." (Format-ExakitVsGreen -Text "A source named my_db already exists (snowflake). Remove it with exakit source remove my_db." -Names @("my_db"))
+Check "...the rest of a dim line dim again after it" "Saved as <G>sales<R><D> (from sales!)." (Format-ExakitVsGreen -Text "Saved as sales (from sales!)." -Base "<D>" -Names @("sales"))
+$script:UiAccent = ""
+Check "no colour: the text as it is, no quotes" "Use at least one letter or digit, for example sales." (Format-ExakitVsGreen -Text "Use at least one letter or digit, for example sales." -Names @("sales"))
+$script:UiAccent, $script:UiReset, $script:UiDim = $keep
 Check "...so a value that is not a valid name names only its input" 2 (Find-ExakitVsTuiNamed -Form $named -Text "port='x y' is not a valid name")
 Check "...the MongoDB URI with user: names uri and user, not user alone" -2 (Find-ExakitVsTuiNamed -Form $named -Text "the MongoDB URI carries credentials (user:password@): give the user with --set user=...")
 
@@ -920,7 +947,7 @@ function Invoke-LineChild([string[]]$Answers, [string[]]$CliArgs) {
     $script:formOut = (@($o) | ForEach-Object { "$_" }) -join "`n"
     $script:formAsked = @(Get-Content -LiteralPath $formRecord -ErrorAction SilentlyContinue)
 }
-Invoke-LineChild @("garbage string", ("jdbc:postgresql://pg.example.com:5432/sales?user=reader&password=" + $pastePw), "", "psline", "", "", "", "y") @("pg")
+Invoke-LineChild @("garbage string", ("jdbc:postgresql://pg.example.com:5432/sales?user=reader&password=" + $pastePw), "", "!!!", "PsLine", "", "", "", "y") @("pg")
 Check "line by line: exit 0" 0 $script:lineCode
 Check "...the connection string is asked first, hidden" "HIDDEN Connection string (hidden) - paste + Enter, or Enter alone for the fields" $script:formAsked[0]
 Check "...under the hint" $true $script:formOut.Contains("INFO Paste the source's connection string, for example:")
@@ -935,7 +962,9 @@ Check "...one legend line above the questions says what the star means" $true $s
 Check "...a required question ends in the star" $true ($script:formAsked -contains "ASK Name (alias) for this connection (lower case, e.g. sales) * []")
 Check "...an optional one shows its default, no star" $true ($script:formAsked -contains "ASK Schema [public]")
 Check "...and the words are gone" 0 @($script:formAsked | Where-Object { $_ -like "*(required)*" -or $_ -like "*(optional)*" }).Count
-Check "...an empty required answer is refused" $true $script:formOut.Contains("Name (alias) for this connection is required")
+Check "...an empty name is refused, with an example" $true $script:formOut.Contains("Give the connection a name (alias), for example sales.")
+Check "...a name with nothing usable in it is refused" $true $script:formOut.Contains("Use at least one letter or digit, for example sales.")
+Check "...a name typed in capitals is made a valid one, and that is said" $true $script:formOut.Contains("    Saved as psline (from PsLine).")
 Check "...the password prompt is skipped" $false ($script:formAsked -contains "HIDDEN Password")
 $db = Get-Content -Raw -LiteralPath $state -Encoding UTF8 | ConvertFrom-Json
 Check "...the string's password reaches the CONNECTION" $pastePw $db.connections.EXAKIT_SRC_PSLINE.secret
@@ -964,6 +993,14 @@ Check "...the questions as before" $true ($script:formAsked -contains "ASK Datab
 Check "...no marks" 0 @($script:formAsked | Where-Object { $_.Contains(" * [") }).Count
 Check "...no legend" $false $script:formOut.Contains("* required")
 Check "...no connection string" 0 @($script:formAsked | Where-Object { $_ -like "*Connection string*" }).Count
+# A typed name the fix turns into a source's name (PsLine is psline, connected
+# above) is the form's refusal and is asked again: only a name typed exactly
+# takes a source's record.
+Invoke-LineChild @("PsLine", "psfold", "", "sales", "", "reader", "", "") @("pg", "--set", "host=pg.example.com", "--dry-run")
+Check "a typed name folded onto a source: exit 0" 0 $script:lineCode
+Check "...refused in the form's words" $true $script:formOut.Contains("A source named psline already exists (postgresql). Choose another name")
+Check "...and asked again" 2 @($script:formAsked | Where-Object { $_ -like "ASK Name (alias) for this connection*" }).Count
+Check "...never Saved as the source's name" $false $script:formOut.Contains("Saved as psline (from PsLine).")
 Remove-Item Env:\FORM_SECRET
 
 Write-Host ""
@@ -1167,6 +1204,10 @@ Check "a gated connector and no name, --json: one object, exit 5" "True 5 gated"
 Check "...and without --json: exit 5 too" 5 $jsonCode
 $one = Invoke-JsonConnect (@("pg", "--name", "Bad-Name") + $pgSet + @("--json"))
 Check "an invalid name, --json: one object, exit 2" "True 2 input" "$one $jsonCode $($jsonDoc.kind)"
+Check "...its error names the name to use" "Bad-Name is not a valid name. Use bad_name." $jsonDoc.error
+Check "...and no colour code anywhere in it" $false $jsonText.Contains([string][char]27)
+$one = Invoke-JsonConnect (@("pg", "--name", "2024_sales") + $pgSet + @("--json", "--dry-run"))
+Check "a digit first, --json: one object, exit 0" "True 0" "$one $jsonCode"
 Set-Content -LiteralPath $state -Value '{"sources": {"pg.example.com": {"tables": ["ORDERS"]}}}' -Encoding ASCII
 
 Write-Host ""
@@ -1885,6 +1926,9 @@ Check "...the status with its reason" $true $out.Contains("password rejected - 2
 Check "...the host on its own line" $true $out.Contains("Host    pg.example.com:5432")
 Check "...the notes, the fix, a first query and the menu's command" $true ($out.Contains("Notes") -and $out.Contains("Fix:    the source rejected") -and $out.Contains("Try:    exakit sql 'SELECT * FROM VS_SALES.<table> LIMIT 10'") -and $out.Contains("Manage: exakit source sales   (menu)"))
 Check "...no raw JSON" $false $out.Contains('{"')
+# A connector with no tips (MongoDB): its card's notes are empty, so no Notes heading.
+$out = Invoke-SourceChild ($cardJson.Replace('"connector": "postgresql", "connector_name": "PostgreSQL"', '"connector": "mongodb", "connector_name": "MongoDB"').Replace('"notes": ["Names arrive in upper case."]', '"notes": []')) @("show", "sales")
+Check "...a card with no notes (MongoDB): no Notes heading" "True False" ("{0} {1}" -f $out.Contains("sales - MongoDB"), $out.Contains("Notes"))
 $out = Invoke-SourceChild $cardJson @("show", "sales", "--details")
 Check "show --details asks the engine for the details" "card sales --details" $script:childCalls
 $out = Invoke-SourceChild $cardJson @("sales")
@@ -1920,6 +1964,99 @@ Remove-Item Env:\EXAKIT_TEST_HOME
     Check "the menu: a broken source puts its fix first" ($script:UiCross + " password rejected - enter the new password") $first[0]
     Check "...then every action, in the bash order" "Tables and columns|Test it now|Pick up new tables|New password or token|Move to a new host|Disconnect for now|Remove it" ((@($first | Select-Object -Skip 1) | ForEach-Object { ($_ -split "  ")[0] }) -join "|")
     Check "...picking Test it now (row 3 under the fix) runs the check, then the card again" "card sales|source check sales|card sales" ($script:menuRuns -join "|")
+
+    # One screen at a time (a console that can draw): the alternate screen
+    # taken and left, a clear before each screen, an action's result under its
+    # title until Enter, Tables and columns in the reader, the cursor back on
+    # the action used last. The console's own writes are captured; what
+    # Write-Host says is read from the information stream, a clear marked in it.
+    $uiAst = [System.Management.Automation.Language.Parser]::ParseFile((J @("setup", "lib", "ui.ps1")), [ref]$null, [ref]$null)
+    foreach ($def in @($uiAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and $n.Name -in @("Enter-ExakitAltScreen", "Exit-ExakitAltScreen") }, $true))) {
+        . ([scriptblock]::Create($def.Extent.Text))
+    }
+    $vsAst3 = [System.Management.Automation.Language.Parser]::ParseFile((J @("setup", "lib", "virtual-schemas.ps1")), [ref]$null, [ref]$null)
+    foreach ($def in @($vsAst3.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and $n.Name -in @("Invoke-ExakitVsSourcePicker", "Show-ExakitVsScreenTitle", "Wait-ExakitVsScreenBack", "Format-ExakitVsScreenPage") }, $true))) {
+        . ([scriptblock]::Create($def.Extent.Text))
+    }
+    $esc = [char]27
+    $script:UiEsc = $esc; $script:UiVt = $true; $script:UiMidDot = [string][char]0x00B7; $script:UiEllipsis = "..."
+    $script:screenOk = $true
+    function Test-ExakitVsScreenOk { return $script:screenOk }
+    function Clear-ExakitScreen { Write-Host "<<CLEAR>>" }
+    function Ok([string]$M) { Write-Host "OK $M" }
+    $script:menuStarts = @(); $script:pages = @(); $script:gone = $false
+    $script:keys = New-Object System.Collections.Queue
+    function Read-ExakitPickMenu { param([string[]]$Rows = @(), $Title, $Head, $Start, $Enter)
+        $script:menuRows += , @($Rows); $script:menuStarts += ("" + $Title + ":" + $Start)
+        if ($script:menuPicks.Count) { $p = $script:menuPicks.Dequeue(); if ($p -eq "throw") { throw "interrupted" }; return [int]$p }; return 0 }
+    function Read-ExakitMenuKey { if ($script:keys.Count) { return $script:keys.Dequeue() }; return @{ Name = 'Enter' } }
+    function Show-ExakitPager { param([string[]]$Lines = @(), [string]$Footer = "") $script:pages += , @(@($Lines) + @("FOOTER " + $Footer)); return "q" }
+    function Invoke-ExakitVsMenuChild { param([string]$Command, [string[]]$Arguments = @(), [switch]$Capture)
+        $script:menuRuns += ("$Command " + ($Arguments -join " ") + $(if ($Capture) { " (captured)" } else { "" }))
+        if ($Arguments[0] -eq "remove") { $script:gone = $true }
+        if ($Capture) { return @(1..30 | ForEach-Object { "  VS_SALES.TABLE_$_ (3 columns)" }) }
+        Write-Host ("  RAN " + $Command + " " + ($Arguments -join " ")) }
+    function Test-ExakitVsSourceExists { param([string]$Name) return (-not $script:gone) }
+    function Invoke-ExakitVsEngine { param([string[]]$Arguments) return @{ Lines = @('RESULT {"sources": [{"name": "sales", "connector_name": "PostgreSQL", "ready": true, "reason": "ready", "tables": 30}]}'); Code = 0 } }
+    # Run-Screen <picks> <function> - the menu or picker, picks queued; the
+    # console's writes in $script:con, Write-Host's lines in $script:said.
+    function Run-Screen([object[]]$Picks, [scriptblock]$Call) {
+        $script:menuRows = @(); $script:menuStarts = @(); $script:menuRuns = @(); $script:pages = @(); $script:gone = $false
+        $script:menuPicks.Clear(); foreach ($p in $Picks) { $script:menuPicks.Enqueue($p) }
+        $sw = New-Object System.IO.StringWriter; $old = [Console]::Out; [Console]::SetOut($sw)
+        $script:threw = $false
+        try { $script:said = @(& $Call 6>&1 | ForEach-Object { "$_" }) }
+        catch { $script:threw = $true }
+        finally { [Console]::SetOut($old) }
+        $script:con = $sw.ToString()
+        $script:text = ($script:said -join "`n")
+    }
+    function Count-Of([string]$Text, [string]$Part) { return ([regex]::Matches($Text, [regex]::Escape($Part))).Count }
+    $title = [string][char]0x25B8 + " Test it now " + $script:UiMidDot + " sales"
+    Run-Screen @(3, 0) { [void](Invoke-ExakitVsSourceMenu -Name "sales") }
+    Check "one screen at a time: the alternate screen taken once and left once" "1 1" ("{0} {1}" -f (Count-Of $script:con "$esc[?1049h"), (Count-Of $script:con "$esc[?1049l"))
+    Check "...and nothing held after it" "" ("" + $env:EXAKIT_ALT_SCREEN_HELD)
+    Check "...each card on a clean screen, the result too: the screen taken (cleared), then clear, card, clear, title, clear, card" "CLEAR|CLEAR|card|CLEAR|title|CLEAR|card" ((@($script:said | ForEach-Object { if ($_ -eq "<<CLEAR>>") { "CLEAR" } elseif ($_ -like "*What do you want to do?*") { "card" } elseif ($_.Contains($title)) { "title" } }) | Where-Object { $_ }) -join "|")
+    Check "...the result under its title, then Enter back" $true ($script:text.Contains($title + "`n`n  RAN source check sales`n`n  Enter: back to sales"))
+    Check "...back on the card, the cursor on the action used last (row 3 under the fix)" ":1|:3" ($script:menuStarts -join "|")
+    Check "...the check, then the card again; q on it ends the menu" "card sales|source check sales|card sales" ($script:menuRuns -join "|")
+    Check "...and never a saved cursor position" "0 0" ("{0} {1}" -f (Count-Of $script:con "$esc[s"), (Count-Of $script:con "${esc}7"))
+    Run-Screen @(2, 0) { [void](Invoke-ExakitVsSourceMenu -Name "sales") }
+    Check "Tables and columns: the output in the reader, captured" "source describe sales (captured)" (@($script:menuRuns | Where-Object { $_ -like "source*" }) -join "|")
+    $page = @($script:pages[0])
+    Check "...the reader's lines: its title first, then the tables" ("  " + [string][char]0x25B8 + " Tables and columns " + $script:UiMidDot + " sales|  VS_SALES.TABLE_1 (3 columns)") (($page[1], $page[3]) -join "|")
+    Check "...the reader's footer: Enter back to the source" "FOOTER Enter: back to sales" $page[$page.Count - 1]
+    Check "...q there is the card at once, no Enter to wait for" 0 (Count-Of $script:text "Enter: back to sales")
+    Run-Screen @(1, 0, 0) { Invoke-ExakitVsSourcePicker }
+    Check "the picker: the list, the card, q back to the list, q out" "Sources:1|:1|Sources:1" ($script:menuStarts -join "|")
+    Check "...one alternate screen for both, left once" "1 1" ("{0} {1}" -f (Count-Of $script:con "$esc[?1049h"), (Count-Of $script:con "$esc[?1049l"))
+    Run-Screen @(1, 8, 0) { Invoke-ExakitVsSourcePicker }
+    Check "remove from the list: its result, then Enter back to the list" $true ($script:text.Contains([string][char]0x25B8 + " Remove it " + $script:UiMidDot + " sales") -and $script:text.Contains("Enter: back to Sources"))
+    Run-Screen @(8) { [void](Invoke-ExakitVsSourceMenu -Name "sales") }
+    Check "exakit source <name>, removed: the screen left, and said on the person's screen" "1 OK sales removed" ("{0} {1}" -f (Count-Of $script:con "$esc[?1049l"), ($script:said | Select-Object -Last 1))
+    Run-Screen @(1, "throw") { Invoke-ExakitVsSourcePicker }
+    Check "interrupted (Ctrl-C ends the pipeline): the finally block leaves the alternate screen" "True 1 " ("{0} {1} {2}" -f $script:threw, (Count-Of $script:con "$esc[?1049l"), $env:EXAKIT_ALT_SCREEN_HELD)
+    # WIN-04: the reader itself (Show-ExakitPager), inside the held alternate
+    # screen, clears with Clear-ExakitScreen (the VT clear, as ui_pager), never
+    # the console's own whole-buffer Clear, on the way in and on the way out.
+    foreach ($def in @($uiAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and $n.Name -in @("Show-ExakitPager", "Clear-ExakitScreen") }, $true))) {
+        . ([scriptblock]::Create($def.Extent.Text))
+    }
+    function Test-ExakitMenuConsole { return $true }
+    function Clear-ExakitKeyBuffer { }
+    $script:UiFancy = $true; $script:UiDim = ""; $script:UiReset = ""
+    $script:keys.Clear(); $script:keys.Enqueue(@{ Name = 'Enter' })
+    $env:EXAKIT_ALT_SCREEN_HELD = "1"
+    $sw = New-Object System.IO.StringWriter; $old = [Console]::Out; [Console]::SetOut($sw)
+    try { $pagerResult = Show-ExakitPager -Lines @("  line one", "  line two") -Footer "Enter: back to sales" }
+    finally { [Console]::SetOut($old); Remove-Item Env:\EXAKIT_ALT_SCREEN_HELD -ErrorAction SilentlyContinue }
+    $pcon = $sw.ToString()
+    Check "the reader in a held alternate screen: cleared with the VT clear on the way in and out, no screen switch" "enter 2 0" ("{0} {1} {2}" -f $pagerResult, (Count-Of $pcon "$esc[H$esc[2J"), (Count-Of $pcon "$esc[?1049"))
+    Check "...never the console's own Clear (whole buffer, the scrollback with it)" 0 ([regex]::Matches((@($uiAst.FindAll({ param($n) ($n -is [System.Management.Automation.Language.FunctionDefinitionAst]) -and $n.Name -eq "Show-ExakitPager" }, $true))[0].Extent.Text), [regex]::Escape("[Console]::Clear()")).Count)
+    function Clear-ExakitScreen { Write-Host "<<CLEAR>>" }
+    $script:screenOk = $false
+    Run-Screen @(3, 0) { [void](Invoke-ExakitVsSourceMenu -Name "sales") }
+    Check "no console that can draw: as before - no alternate screen, no clear, no Enter wait" "0 0 0" ("{0} {1} {2}" -f (Count-Of $script:con "$esc[?1049h"), (Count-Of $script:text "<<CLEAR>>"), (Count-Of $script:text "Enter: back to"))
 }
 Remove-Item Env:\EXAKIT_VS_FAKE_DB, Env:\FAKE_VS_STATE
 if (-not $env:KEEP_WORK) { Remove-Item -Recurse -Force -LiteralPath $work -ErrorAction SilentlyContinue } else { Write-Host "work: $work" }

@@ -293,6 +293,25 @@ check "cached value is used" "$V_CACHED_EXAPUMP" "$( exakit_versions_value compo
 printf 'corrupted by hand\n' > "$EXAKIT_VERSIONS_CACHE"
 check "unreadable cache falls back to the kit copy" "baked" "$( exakit_versions_source )"
 check "kit copy answers again" "$V_BAKED_EXAPUMP" "$( exakit_versions_value components.exapump.version )"
+
+# THE EXAPUMP FLOOR IS DATA (0.3.2). exapump 0.9.1 and older count a `?` in a
+# comment or a string as a placeholder, so Step 3 failed on a user's old
+# exapump. components.exapump.min_version is the oldest one the kit runs; the
+# constants in both shells are its offline copy and name the same release.
+echo "exapump floor:"
+V_EXAPUMP_MIN="$(shipped components.exapump.min_version)"
+check "components.exapump.min_version is a plain release" "yes" \
+    "$(printf '%s' "$V_EXAPUMP_MIN" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' && echo yes || echo no)"
+check "the floor is at or below the pinned exapump" "yes" \
+    "$( [ "$V_EXAPUMP_MIN" = "$V_BAKED_EXAPUMP" ] && echo yes || { exakit_version_newer "$V_BAKED_EXAPUMP" "$V_EXAPUMP_MIN" && echo yes || echo no; } )"
+check "the floor is at least 0.9.2 (placeholders inside strings and comments)" "yes" \
+    "$( [ "$V_EXAPUMP_MIN" = "0.9.2" ] && echo yes || { exakit_version_newer "$V_EXAPUMP_MIN" "0.9.2" && echo yes || echo no; } )"
+check "EXAKIT_EXAPUMP_MIN_VERSION_FALLBACK matches the manifest" "$V_EXAPUMP_MIN" "$EXAKIT_EXAPUMP_MIN_VERSION_FALLBACK"
+check "the PowerShell exapump floor matches the manifest" "$V_EXAPUMP_MIN" \
+    "$(sed -n 's/^\$script:ExapumpMinVersionFallback = .* else { "\([^"]*\)" }$/\1/p' "$ROOT/setup/lib/exakit-common.ps1")"
+check "the floor is read from the kit copy" "$V_EXAPUMP_MIN" "$(exakit_exapump_min_version)"
+check "...and from the constant when the kit copy has none" "$EXAKIT_EXAPUMP_MIN_VERSION_FALLBACK" \
+    "$(exakit_versions_pin() { return 1; }; exakit_exapump_min_version)"
 # A CACHE OLDER THAN THE KIT MUST NOT DOWNGRADE IT. Reported from a Windows
 # machine: a cache left by an earlier kit advertised launcher 2.2.0, the fetch
 # could not reach the network, and the cache stood - so the installer fetched

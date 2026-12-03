@@ -287,5 +287,5 @@ temperature range on a given day.
 - **Revenue** in TPC-H (kit convention): `l_extendedprice * (1 - l_discount)` — net of line discount,
   excludes tax, does not subtract returns. Add `WHERE l_returnflag <> 'R'` to exclude returned lines.
 
-See **[example-questions.md](example-questions.md)** for 21 ready-to-ask questions with validated
-reference SQL you can inspect before running.
+See **[example-questions.md](example-questions.md)** for questions to ask your AI assistant
+about this data.

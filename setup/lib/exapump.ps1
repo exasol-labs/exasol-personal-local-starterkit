@@ -171,6 +171,7 @@ function Get-ExapumpExpectedSha256 {
 function Get-ExapumpPinnedSha256 {
     param([Parameter(Mandatory)][string]$AssetName)
     switch ($AssetName) {
+        "exapump-0.14.2-windows-x86_64.exe" { return "fae184fef21ca56d5e646fa884d918706706a1ba92f034587338deb24931d99b" }
         "exapump-0.14.1-windows-x86_64.exe" { return "39280a992e0a4f97c1176a94cbe0f560dafb186913bce4fb7609119a520496fb" }
         "exapump-0.14.0-windows-x86_64.exe" { return "c3fbfdbc1a6e5017f6cd869b432f552f3f8999743ebdd0c9eae5e88421165fa4" }
         "exapump-0.13.0-windows-x86_64.exe" { return "b6eccf50732f4f2d3d4f6edb34789e6e24e94d9c6dbd50f5f080104b375aa838" }
@@ -195,9 +196,85 @@ function Get-ExapumpDigestFromApi {
 function Get-ExapumpCli {
     # An explicit override first: see the note on $script:ExapumpBinPath.
     if ($env:EXAKIT_EXAPUMP_BIN) { return $env:EXAKIT_EXAPUMP_BIN }
+    # Then the kit's own copy, when the kit installed one: beside a user's
+    # exapump too old to use, it is the one the kit runs (Install-Exapump), as
+    # exapump_cli prefers $EXAKIT_EXAPUMP_BIN on macOS and Linux.
+    if ((Test-Path -LiteralPath $script:ExapumpBinPath) -and
+        ("" + (Get-ExakitManifestValue "components.exapump.ownership")) -eq "kit" -and
+        ("" + (Get-ExakitManifestValue "components.exapump.ownership_path")) -eq $script:ExapumpBinPath) {
+        return $script:ExapumpBinPath
+    }
     $cmd = Get-Command exapump -ErrorAction SilentlyContinue
     if ($cmd) { return $cmd.Source }
     return $script:ExapumpBinPath
+}
+
+# Update-ExapumpInPlace <path> <version> - a user's own exapump, a plain file
+# in a folder they can write to, replaced where it is by the <version> release:
+# downloaded and checked against the same SHA-256 Install-Exapump uses, written
+# to a temporary file in the same folder, proven to run and to be <version>,
+# then moved over the old one. Any failure leaves the user's file exactly as it
+# was, and returns $false. The kit does not take it over: its path and its
+# owner stay the user's. Twin of exapump_replace_in_place in exapump.sh.
+function Update-ExapumpInPlace {
+    param([string]$Path, [string]$Version)
+    $previousVersion = $script:ExapumpVersion
+    $previousNotes = $script:ExakitRecordFailureNotes
+    $tmp = ""
+    try {
+        $script:ExakitRecordFailureNotes = $false
+        $script:ExapumpVersion = $Version
+        $asset = Get-ExapumpAssetName
+        if (-not $asset) { return $false }
+        $expected = Get-ExapumpExpectedSha256 $asset
+        if (-not $expected) {
+            Write-ExakitLog "ERR" "no checksum for $asset, so $Path is left as it is"
+            return $false
+        }
+        $tmp = Join-Path (Split-Path -Parent $Path) (".exapump-update-" + [guid]::NewGuid().ToString("N") + [IO.Path]::GetExtension($Path))
+        $url = "https://github.com/$($script:ExapumpRepo)/releases/download/v$Version/$asset"
+        if (-not (Get-ExakitFile -Url $url -Dest $tmp -Soft)) { return $false }
+        if ((Get-ExakitSha256 $tmp) -ne $expected.ToLowerInvariant()) {
+            Write-ExakitLog "ERR" "checksum mismatch for $asset, so $Path is left as it is"
+            return $false
+        }
+        $live = Get-ExakitProbedVersion -Command $tmp -Arguments @("--version")
+        if ($live -ne $Version) {
+            Write-ExakitLog "ERR" "the verified exapump $Version does not run here, so $Path is left as it is"
+            return $false
+        }
+        Move-Item -Force -LiteralPath $tmp -Destination $Path
+        $tmp = ""
+        return $true
+    } catch {
+        Write-ExakitLog "ERR" "exapump could not be replaced at ${Path}: $_"
+        return $false
+    } finally {
+        $script:ExapumpVersion = $previousVersion
+        $script:ExakitRecordFailureNotes = $previousNotes
+        if ($tmp) { Remove-Item -Force -LiteralPath $tmp -ErrorAction SilentlyContinue }
+    }
+}
+
+# Update-ExapumpBelowFloor <path> <version> - the installer's preflight for a
+# user's own exapump older than components.exapump.min_version, which Step 3
+# cannot use. It is updated through its owner (Get-ExakitForeignOwner), never
+# moved or removed. $true once the exapump at <path> is at or above the floor,
+# $false when it could not be updated, so the caller installs the kit's own.
+# Twin of exapump_below_floor in exapump.sh.
+function Update-ExapumpBelowFloor {
+    param([string]$Path, [string]$Have)
+    $min = Get-ExakitExapumpMinVersion
+    $owner = Get-ExakitForeignOwner -Id "exapump" -Advertised $script:ExapumpVersion -Binary $Path
+    if (-not $owner.Kind) { return $false }
+    Info "Your exapump $Have is older than $min, which the kit needs, so the kit updates it with $($owner.Owner)."
+    $code = 1
+    try { $code = Invoke-ExakitForeignRun -Id "exapump" -Owner $owner -Advertised $script:ExapumpVersion } catch { $code = 1 }
+    if ("$code" -ne "0") { return $false }
+    $now = Get-ExakitProbedVersion -Command $Path -Arguments @("--version")
+    if (-not $now -or (Test-ExakitVersionNewer -Latest $min -Current $now)) { return $false }
+    Ok "exapump updated to $now ($($owner.Owner))"
+    return $true
 }
 
 function Install-Exapump {
@@ -243,7 +320,26 @@ function Install-Exapump {
                 $ErrorActionPreference = $previousEAP
             }
             Set-ExakitReusedOwnership "exapump" $existing
-            if ((Test-ExakitComponentManaged "exapump") -and $have -and $have -ne $script:ExapumpVersion -and $existing -eq $script:ExapumpBinPath) {
+            # A user's own exapump older than the floor cannot run Step 3: it is
+            # updated through its owner first (Update-ExapumpBelowFloor). One
+            # that cannot be is kept as it is, and the kit installs its own in
+            # the kit's bin folder and uses that one (Get-ExapumpCli prefers
+            # it). Twin of the same check in exapump_install.
+            $useOwn = $false
+            if (-not (Test-ExakitComponentManaged "exapump") -and $have -and
+                (Test-ExakitVersionNewer -Latest (Get-ExakitExapumpMinVersion) -Current $have)) {
+                if (Update-ExapumpBelowFloor -Path $existing -Have $have) {
+                    $have = Get-ExakitProbedVersion -Command $existing -Arguments @("--version")
+                } elseif ($existing -ne $script:ExapumpBinPath) {
+                    Info "Your exapump $have is older than $(Get-ExakitExapumpMinVersion), which the kit needs. The kit uses its own exapump instead and leaves yours as it is."
+                    $useOwn = $true
+                } else {
+                    Warn2 "Your exapump $have is older than $(Get-ExakitExapumpMinVersion), which the kit needs, and the kit cannot update it. Update it, then run the installer again."
+                }
+            }
+            if ($useOwn) {
+                # On to the download below, into the kit's own bin folder.
+            } elseif ((Test-ExakitComponentManaged "exapump") -and $have -and $have -ne $script:ExapumpVersion -and $existing -eq $script:ExapumpBinPath) {
                 Info "exapump $have is installed; this kit ships $($script:ExapumpVersion) - replacing it"
                 Remove-Item -Force $existing -ErrorAction SilentlyContinue
             } else {

@@ -343,16 +343,16 @@
       "command": "exasol",
       "options": "<launcher arguments...>",
       "summary": "Run the starter kit's own Exasol Personal launcher.",
-      "description": "The kit's launcher is not on PATH, so an exasol you type stays your own. exakit exasol runs the kit's one with the arguments exactly as given, and its input, output and exit code are the launcher's own: the kit folder's launcher, with the kit's own home when it runs next to your own Exasol Personal on macOS or Linux. With no launcher of the kit's yet, it says so and exits 1. An advanced user may add the alias themselves: alias exasol='exakit exasol'. The kit never writes it.",
+      "description": "The kit's launcher is not on PATH, so an exasol you type stays your own. exakit exasol runs the kit's one with the arguments as given, and its input, output and exit code are the launcher's own: the kit folder's launcher, with the kit's own home when it runs next to your own Exasol Personal on macOS or Linux. A command that acts on a deployment and names none gets the kit's own deployment folder, so exakit exasol connect reaches the kit's database, never the launcher's default. A -d, --deployment or --deployment-dir you type is kept, and init and install never get the kit's folder. With no launcher of the kit's yet, it says so and exits 1. An advanced user may add the alias themselves: alias exasol='exakit exasol'. The kit never writes it.",
       "examples": [
         "exakit exasol version",
         "exakit exasol deployments list",
-        "exakit exasol status -d starter-kit-local"
+        "exakit exasol status"
       ],
       "parameters": [
         {
           "name": "<launcher arguments...>",
-          "description": "Passed to the launcher unchanged.",
+          "description": "Passed to the launcher as given. A command that acts on a deployment and names none also gets --deployment-dir with the kit's own deployment folder.",
           "default": "none",
           "required": false
         }
@@ -513,7 +513,7 @@
       "parameters": [
         {
           "name": "<component>...",
-          "description": "Update only these kit-owned components or add-ons, each once and in any order. A uv or pyexasol the kit did not install is updated through its own tool, and other user-owned components are kept. An add-on that is not installed is not updated: install it with exakit marketplace <id>.",
+          "description": "Update only these kit-owned components or add-ons, each once and in any order. A uv, pyexasol or exapump the kit did not install is updated through its own tool, and other user-owned components are kept. An add-on that is not installed is not updated: install it with exakit marketplace <id>.",
           "default": "all",
           "required": false
         },

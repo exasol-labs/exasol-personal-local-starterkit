@@ -56,7 +56,9 @@ self-hosted server.
 | (none) | Every field is required. | |
 
 - The URI is kept without `user:password@`. A URI pasted with them gives the
-  user and the password, which the database keeps in the CONNECTION.
+  user and the password, which the database keeps in the CONNECTION. In the
+  terminal form, a URI typed with them has them taken out, and the user and
+  the password are asked for below it.
 - Keep `authSource=admin` (or leave it out): the adapter always signs in
   against `admin`.
 

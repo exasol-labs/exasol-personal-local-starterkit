@@ -71,11 +71,11 @@
     },
     {
       "command": "exakit exasol info",
-      "options": "-d starter-kit-local",
+      "options": "",
       "summary": "The launcher's own view of the kit's database.",
-      "description": "Typed without -d, exasol info and exasol status look at the launcher's default deployment, which is not the kit's. exakit exasol runs the kit's own launcher.",
+      "description": "Typed by hand, exasol info and exasol status look at the launcher's default deployment, which is not the kit's. exakit exasol runs the kit's own launcher on the kit's own database.",
       "examples": [
-        "exakit exasol info -d starter-kit-local"
+        "exakit exasol info"
       ]
     }
   ],
@@ -111,7 +111,7 @@
     },
     {
       "symptom": "exasol status does not show the kit's database",
-      "remedy": "The kit's database is the deployment starter-kit-local. Run exakit status, or exakit exasol status -d starter-kit-local."
+      "remedy": "The kit's database is the deployment starter-kit-local. Run exakit status, or exakit exasol status."
     },
     {
       "symptom": "Windows: the installer says this Exasol Personal is newer than the starter kit supports",

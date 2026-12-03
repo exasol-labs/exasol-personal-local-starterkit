@@ -151,9 +151,13 @@ touching the scheduler at all.
   the 02:00 job on wake; the next occurrence is computed from the current
   clock. If a run must happen after wake, use a shorter schedule or trigger
   the SQL once by hand.
-- **One instance per task table**, enforced by the launcher's pidfile guard —
-  a second copy refuses to start, because two pollers would run every job
-  twice.
+- **One instance per task table**, enforced by the launcher's lock — the
+  supervisor holds an exclusive OS lock on `exasol-scheduler.lock` in the
+  add-on's home for its whole life, so a second copy (the login entry,
+  `exakit start`, a run by hand) waits up to 10s for one that is shutting
+  down, then says it is already running and exits 0, because two pollers
+  would run every job twice. The OS drops the lock when the supervisor ends,
+  so it never goes stale, and the engine never holds it.
 - **The engine exits on fatal errors, and the kit supervises it.** The
   launcher waits (bounded, ~2 min) for the database at login, restarts the
   engine 5s apart five times, then backs off to one try a minute, and **never
@@ -172,7 +176,7 @@ touching the scheduler at all.
 | `restarting (waiting for the database ...)` | the database is down or restarting; the scheduler comes back by itself once it answers | `exakit start` if the database stays down |
 | `stopped (gave up after N rapid failures ...)` | a kit before 0.3.0 stopped supervising | `exakit start exasol-scheduler` |
 | a `FAILED` row with `insufficient privileges` | the task touches a schema `scheduler_svc` has no grant for | `GRANT` what the job needs to `SCHEDULER_SVC`, it retries on the next occurrence |
-| `exasol-scheduler is already running (pid ...)` on start | the singleton guard — one poller per task table | that is the answer, not an error; `exakit stop exasol-scheduler` then `exakit start exasol-scheduler` if you truly mean to restart (bare `exakit stop` takes the database down too) |
+| `exasol-scheduler is already running, so this copy exits and starts no second engine.` in a log | the single-instance lock — one poller per task table | that is the answer, not an error; `exakit stop exasol-scheduler` then `exakit start exasol-scheduler` if you truly mean to restart (bare `exakit stop` takes the database down too) |
 | a task ran twice per minute | a second scheduler outside the kit polls the same table | stop the copy the kit does not manage; the guard only covers kit-started ones |
 | the MCP tools cannot `INSERT` into `SCHED_TASKS` | the read-only boundary, by design | create tasks via `exakit sql --write` (admin), with the SQL shown first |
 | nothing in `SCHED_HISTORY` for a due task | scheduler not running, or task `ENABLED = FALSE` | `exakit status`, then check the row's `"ENABLED"` |

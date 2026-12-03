@@ -1391,10 +1391,12 @@ class Engine(object):
             raise Failure("%s is not available yet: %s" % (entry["name"], entry["gate"]), EXIT["gated"], "gated")
         if not name:
             raise Failure("the connection has no name", EXIT["input"], "input",
-                          remedy="give it one with --name (lower case letters, digits and _, a letter first, e.g. sales)")
-        if not sources.NAME.match(name):
-            raise Failure("the source name must be lower case letters, digits and _ (start with a letter, at most 40), "
-                          "e.g. sales", EXIT["input"])
+                          remedy="give it one with --name (lower case letters, digits and _, e.g. sales)")
+        refusal = sources.name_refusal(name)
+        if refusal:
+            # Named on the command line: refused with the name that would do,
+            # never changed behind the caller's back (the form fixes a typed one).
+            raise Failure(refusal, EXIT["input"])
         connector = self.defs.connector(connector_id)
         profile = self.defs.profile(connector["profile"])
         if self.store.exists(name):

@@ -125,9 +125,12 @@ if ! command -v python3 >/dev/null 2>&1; then
 fi
 
 printf '\n== ui_checkbox_menu with tree specs, on a terminal ==\n'
+# The keys of cb and pick wait for the menu's hint line: a menu drops what was
+# typed before it opened, so keys sent on the clock alone were lost whenever a
+# loaded machine took longer than the clock to put the menu up.
 cb() { # cb <keys> - the replay's report
     TTY_REPLAY_RAW="${TMPDIR:-/tmp}/tree-checkbox.raw" \
-        python3 "$ROOT/tests/lib/tty-replay.py" "$ROOT/tests/lib/tree-checkbox-scenario.sh" "$ROOT" "Pick" "$1" 2>&1
+        python3 "$ROOT/tests/lib/tty-replay.py" "$ROOT/tests/lib/tree-checkbox-scenario.sh" "$ROOT" "Pick" '\x02to move\x03'"$1" 2>&1
 }
 OUT="$(cb 'j j j \r')"
 has "the collapsed rows open under the ticked parent, as radio rows" "(•) Cat A" "$OUT"
@@ -151,7 +154,7 @@ lacks "...and its hint says nothing about →" "to open" "$(cat "${TMPDIR:-/tmp}
 printf '\n== exakit connect: the source menu ==\n'
 pick() { # pick <keys> - the replay's report in PICK_OUT, its answer line in PICK
     PICK_OUT="$(TTY_REPLAY_RAW="${TMPDIR:-/tmp}/pick.raw" TTY_REPLAY_COLS=100 python3 "$ROOT/tests/lib/tty-replay.py" \
-        "$ROOT/tests/lib/lakehouse-picker-scenario.sh" "$ROOT" "Federation: Select data sources" "$1" 2>&1)"
+        "$ROOT/tests/lib/lakehouse-picker-scenario.sh" "$ROOT" "Federation: Select data sources" '\x02to move\x03'"$1" 2>&1)"
     PICK_RC=$?
     PICK="$(printf '%s\n' "$PICK_OUT" | grep '^PICKED=' | tail -1)"
 }
@@ -228,13 +231,13 @@ lacks "...in either direction" "▾" "$SCREEN"
 pick "${LAKE}j jjjj \\r"
 check "the cursor steps from the last files option to the next catalog" \
     "PICKED=lakehouse CATALOG=unity FILES=vended RC=0" "$PICK"
-pick "${LAKE}j "
+TTY_REPLAY_TAIL=20 pick "${LAKE}j "
 SCREEN="$(printf '%s\n' "$PICK_OUT" | sed -n '/=== FINAL SCREEN ===/,/=== tables on screen/p')"
 has "the picked catalog's files hang under it" "│  │  ├─ (•) Let the catalog give access" "$SCREEN"
 # Google Cloud Storage is in no catalog's "valid" list (connector.json): no row at all.
 has "...Azure closes the branch" "│  │  └─ ( ) Azure ADLS Gen2" "$SCREEN"
 lacks "...Google Cloud Storage is not offered" "Google Cloud Storage" "$SCREEN"
-pick "${LAKE}jjj "
+TTY_REPLAY_TAIL=20 pick "${LAKE}jjj "
 SCREEN="$(printf '%s\n' "$PICK_OUT" | sed -n '/=== FINAL SCREEN ===/,/=== tables on screen/p')"
 has "Glue shows its files as a note, not a choice" "│  │  └─ files: Amazon S3 (automatic)" "$SCREEN"
 pick "${LAKE}j jjjjjj \\r"
@@ -248,10 +251,11 @@ check "Lakehouse goes with other sources" "PICKED=postgresql lakehouse CATALOG=g
 pick 'k\r'
 check "Enter on Skip picks nothing" "PICKED= CATALOG= FILES= RC=5" "$PICK"
 
-pick 'k'
+# A replay with no Enter looks at the screen its last key left, 20 s on.
+TTY_REPLAY_TAIL=20 pick 'k'
 SCREEN="$(printf '%s\n' "$PICK_OUT" | sed -n '/=== FINAL SCREEN ===/,/=== tables on screen/p')"
 check "the menu has 11 sources" "11" "$(printf '%s\n' "$SCREEN" | grep -cE '^  │ \[ \] (├|└)─ ')"
-PICKER_OLD_CATALOG=1 pick 'k'
+PICKER_OLD_CATALOG=1 TTY_REPLAY_TAIL=20 pick 'k'
 SCREEN="$(printf '%s\n' "$PICK_OUT" | sed -n '/=== FINAL SCREEN ===/,/=== tables on screen/p')"
 check "...also while the catalog still lists iceberg-rest and unity: the one Lakehouse row folds them" \
     "11" "$(printf '%s\n' "$SCREEN" | grep -cE '^  │ \[ \] (├|└)─ ')"

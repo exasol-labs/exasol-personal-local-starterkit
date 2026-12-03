@@ -34,6 +34,31 @@ NETSTAT_DE = (NETSTAT_EN.replace("Active Connections", "Aktive Verbindungen")
               .replace("LISTENING", "ABHÖREN").replace("ESTABLISHED", "HERGESTELLT").replace("TIME_WAIT", "WARTEND"))
 
 
+class CommandArgvTest(unittest.TestCase):
+    """A process is matched by its argv word for word, not by its command line joined with spaces (SEC-09)."""
+
+    def test_a_windows_command_line_splits_as_the_c_runtime_does(self) -> None:
+        line = (r'"C:\Program Files\Python\python.exe" "C:\Users\a b\kit\marketplace\scheduler_launcher.py" '
+                r'"C:\Users\a b\.exasol-starter-kit\exasol-scheduler" "a""b" c\\"d e" f\"g h\i')
+        self.assertEqual([r"C:\Program Files\Python\python.exe",
+                          r"C:\Users\a b\kit\marketplace\scheduler_launcher.py",
+                          r"C:\Users\a b\.exasol-starter-kit\exasol-scheduler", 'a"b', "c\\d e", 'f"g', r"h\i"],
+                         process.split_windows_command(line))
+        self.assertEqual(["python.exe", "x", ""], process.split_windows_command('  python.exe x ""  '))
+        self.assertEqual([], process.split_windows_command("   "))
+
+    @unittest.skipIf(sys.platform == "win32", "the argv of a POSIX process")
+    def test_a_running_process_argv_keeps_spaces_and_empty_words(self) -> None:
+        child = subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()", "a b", "", "c"],
+                                 stdin=subprocess.PIPE)
+        try:
+            self.assertEqual(["-c", "import sys; sys.stdin.read()", "a b", "", "c"],
+                             process.command_argv(child.pid)[1:])
+        finally:
+            child.stdin.close()
+            child.wait(timeout=10)
+
+
 class WindowsListenerTest(unittest.TestCase):
     """Windows prints netstat's state column in the display language (German: ABHÖREN). Matching the English word
     found no listener on a German Windows, so update and stop never reached a login-started dash-server (WIN-02)."""

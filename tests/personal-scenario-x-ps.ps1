@@ -1532,22 +1532,32 @@ class KitExasol {
     }
     $exChild = Join-Path $work "ex-child.ps1"
     Set-Content -Path $exChild -Encoding Ascii -Value @'
-param([string]$Repo, [string]$Cli, [string]$Owner, [string]$ArgFile)
+param([string]$Repo, [string]$Cli, [string]$Owner, [string]$ArgFile, [string]$DeployDir = "")
 $ErrorActionPreference = "Stop"
 $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $Repo "setup/exakit.ps1"), [ref]$null, [ref]$null)
-Invoke-Expression ($ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq "Invoke-CmdExasol" }, $true).Extent.Text)
-$global:exmf = @{ "components.personal.ownership" = $Owner; "components.personal.ownership_path" = $Cli }
+foreach ($fn in @("Get-ExasolDeployDirAt", "Invoke-CmdExasol")) {
+    Invoke-Expression ($ast.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn }, $true).Extent.Text)
+}
+Invoke-Expression ($ast.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$script:ExakitExasolDeployCommands' }, $true).Extent.Text)
+$global:exmf = @{ "components.personal.ownership" = $Owner; "components.personal.ownership_path" = $Cli; "runtime.deployment_dir" = $DeployDir }
 function Get-ExakitManifestValue([string]$Path) { if ($Owner -eq "none") { return $null }; return $global:exmf[$Path] }
+# The kit's folder where it is now: the recorded one, in this stand-in.
+function Update-PersonalDeployDir { $script:PersonalDeployDir = $DeployDir }
 $a = @(Get-Content -LiteralPath $ArgFile | ForEach-Object { if ($_ -eq "<empty>") { "" } else { $_ } })
 Invoke-CmdExasol -Arguments $a
 '@
-    function Invoke-Exasol([string]$Owner, [string[]]$ArgList) {
+    function Invoke-Exasol([string]$Owner, [string[]]$ArgList, [string]$DeployDir = "") {
         $argFile = Join-Path $work "ex-args.txt"
         Set-Content -LiteralPath $argFile -Value @($ArgList | ForEach-Object { if ($_ -eq "") { "<empty>" } else { $_ } })
         $previous = $ErrorActionPreference
         $ErrorActionPreference = "Continue"
+        # -DeployDir only when there is one: Windows PowerShell 5.1 drops an
+        # empty argument to a native command, so "-DeployDir ''" reached the
+        # child as -DeployDir with no value and it stopped before running.
+        $childArgs = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $exChild, "-Repo", $repo, "-Cli", $exStub, "-Owner", $Owner, "-ArgFile", $argFile)
+        if ($DeployDir -ne "") { $childArgs += @("-DeployDir", $DeployDir) }
         try {
-            $lines = @(& $rrEngine -NoProfile -ExecutionPolicy Bypass -File $exChild -Repo $repo -Cli $exStub -Owner $Owner -ArgFile $argFile 2>&1 | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
+            $lines = @(& $rrEngine @childArgs 2>&1 | ForEach-Object { "$_".Trim() } | Where-Object { $_ })
             $code = $LASTEXITCODE
         } finally { $ErrorActionPreference = $previous }
         return [pscustomobject]@{ Lines = $lines; Code = $code }
@@ -1559,6 +1569,55 @@ Invoke-CmdExasol -Arguments $a
     Check "a launcher receipt of the user's (an install from before the kit's own folder): that launcher" "[version]|3" ("{0}|{1}" -f (@($ex.Lines | Where-Object { $_.StartsWith("[") }) -join "|"), $ex.Code)
     $ex = Invoke-Exasol "none" @("status")
     Check "no launcher of the kit's recorded: one line, exit 1, nothing run" "1|The starter kit has no Exasol launcher of its own yet. Run the installer first." ("{0}|{1}" -f $ex.Code, ($ex.Lines -join "|"))
+
+    Write-Host "== exakit exasol: a command that names no deployment reaches the kit's own (#66)"
+    # The launcher's command paths that act on one deployment, from the help of
+    # launcher 2.5.0 (every command whose own help lists --deployment-dir), but
+    # init and install, which create one. Both shells keep the same list.
+    $exPaths = "connect|status|start|stop|info|deploy|destroy|remove|config get|config reset|config set|diag info|diag local|diag unlock|mcp disable|mcp enable|mcp instructions|mcp status|shell container|shell host|sidecar config get|sidecar config reset|sidecar config set|sidecar disable|sidecar enable|sidecar list|sidecar status|slc custom install|slc custom update|slc install|slc list|slc remove|slc update"
+    $exAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $repo "setup/exakit.ps1"), [ref]$null, [ref]$null)
+    foreach ($exFn in @("Get-ExasolDeployDirAt")) {
+        . ([scriptblock]::Create($exAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $exFn }, $true).Extent.Text))
+    }
+    . ([scriptblock]::Create($exAst.Find({ param($n) $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$script:ExakitExasolDeployCommands' }, $true).Extent.Text))
+    Check "the list in exakit.ps1 is the launcher's, pinned" $exPaths ($script:ExakitExasolDeployCommands -join "|")
+    $shList = ""
+    foreach ($l in (Get-Content -LiteralPath (Join-Path $repo "setup/exakit"))) { if ($l -match '^EXAKIT_EXASOL_DEPLOY_COMMANDS="(.*)"$') { $shList = $Matches[1] } }
+    Check "...and exakit has the same list" $exPaths $shList
+    $bad = @()
+    foreach ($p in $exPaths.Split("|")) {
+        $w = @($p.Split(" "))
+        $at = Get-ExasolDeployDirAt -Arguments (@($w) + @("--json"))
+        if ($at -ne $w.Count) { $bad += "$p=$at" }
+    }
+    Check "every command of the list: --deployment-dir right after its command path" "" ($bad -join " ")
+    foreach ($case in @(
+        @("--log-level|debug|sidecar|config|get|mcp", 5),
+        @("--auto-approve|--log-level=warn|stop", 3),
+        @("shell|host|--|ls|-d|/", 2),
+        @("slc|install|python3|", 2),
+        @("connect|-d|starter-kit-local", -1), @("connect|-dstarter-kit-local", -1),
+        @("status|--deployment|mine", -1), @("status|--deployment=mine", -1),
+        @("destroy|--deployment-dir|C:\x y", -1), @("info|--deployment-dir=C:\x", -1),
+        @("--log-level|debug|stop|-d|mine", -1),
+        @("version", -1), @("presets|list", -1), @("-h", -1), @("--help", -1), @("help|connect", -1),
+        @("init|local", -1), @("install|local", -1), @("deployments|list", -1), @("cache|list", -1),
+        @("completion|bash", -1), @("config", -1), @("sidecar", -1), @("slc|custom", -1), @("stat", -1),
+        @("Status", -1), @("--log-level", -1), @("", -1))) {
+        $words = @()
+        if ($case[0] -ne "") { $words = @($case[0].Split("|")) }
+        Check "where --deployment-dir goes: $($case[0] -replace '\|', ' ')" $case[1] (Get-ExasolDeployDirAt -Arguments $words)
+    }
+    Check "no arguments at all: none" -1 (Get-ExasolDeployDirAt -Arguments @())
+    $exDir = Join-Path $work "kit deploy\starter-kit-local"
+    $ex = Invoke-Exasol "kit" @("connect", "-c", "select 1", "") $exDir
+    Check "connect, the kit's database recorded: its folder after the command, the rest as typed, the launcher's exit code" "[connect][--deployment-dir][$exDir][-c][select 1][]|3" ("{0}|{1}" -f (@($ex.Lines | Where-Object { $_.StartsWith("[") }) -join ""), $ex.Code)
+    $ex = Invoke-Exasol "kit" @("status", "-d", "starter-kit-local") $exDir
+    Check "...a deployment named by the user: as typed" "[status][-d][starter-kit-local]|3" ("{0}|{1}" -f (@($ex.Lines | Where-Object { $_.StartsWith("[") }) -join ""), $ex.Code)
+    $ex = Invoke-Exasol "kit" @("install", "local") $exDir
+    Check "...install: as typed, never into the kit's folder" "[install][local]|3" ("{0}|{1}" -f (@($ex.Lines | Where-Object { $_.StartsWith("[") }) -join ""), $ex.Code)
+    $ex = Invoke-Exasol "kit" @("connect") ""
+    Check "no database recorded: as typed" "[connect]|3" ("{0}|{1}" -f (@($ex.Lines | Where-Object { $_.StartsWith("[") }) -join ""), $ex.Code)
 
     Write-Host "== exakit exasol <args>, through the real exakit.ps1: as typed, and nothing redirects it"
     # The whole CLI in a child process, with a kit home of its own whose
@@ -1604,6 +1663,21 @@ Invoke-CmdExasol -Arguments $a
     Check "-File: -c never dispatches another kit command" "[connect][-c][uninstall] 3" (Invoke-Kit @("exasol", "connect", "-c", "uninstall"))
     Check "-File: -v is not dropped" "[-v][version] 3" (Invoke-Kit @("exasol", "-v", "version"))
     Check "-File: --help is the launcher's" "[install][--help] 3" (Invoke-Kit @("exasol", "install", "--help"))
+    # The kit's database recorded: a command that names none reaches it, by
+    # -File and by exakit.cmd's line, and one with no deployment stays as typed.
+    $xHomeKeep = $xHome
+    $xDirKeep = $env:EXAKIT_PERSONAL_DEPLOY_DIR
+    $xHome = Join-Path $work "xhome-db"
+    $xDb = Join-Path $work "x kit db"
+    New-Item -ItemType Directory -Force -Path $xHome, $xDb | Out-Null
+    Set-Content -Path (Join-Path $xHome "manifest.json") -Encoding Ascii -Value (@{ components = @{ personal = @{ ownership = "kit"; ownership_path = $exStub } }; runtime = @{ type = "personal"; ownership = "kit"; ownership_path = $xDb; deployment_dir = $xDb } } | ConvertTo-Json -Depth 5)
+    $env:EXAKIT_PERSONAL_DEPLOY_DIR = $xDb
+    try {
+        Check "the kit's database recorded, -File: connect reaches it" "[connect][--deployment-dir][$xDb] 3" (Invoke-Kit @("exasol", "connect"))
+        Check "...exakit.cmd's line: the folder after the command, the rest as typed" "[sidecar][list][--deployment-dir][$xDb][--json] 3" (Invoke-Kit @("exasol") "exasol sidecar list --json")
+        Check "...-d typed: as typed" "[status][-d][mine] 3" (Invoke-Kit @("exasol") "exasol status -d mine")
+        Check "...version: as typed" "[version] 3" (Invoke-Kit @("exasol", "version"))
+    } finally { $xHome = $xHomeKeep; $env:EXAKIT_PERSONAL_DEPLOY_DIR = $xDirKeep }
     # EVERY PREFIX OF EVERY PARAMETER exakit.ps1 DECLARES, bare, with a value,
     # and with a value that names a kit command: all the launcher's, whichever
     # way it is started. The declared names come from the script itself, so a

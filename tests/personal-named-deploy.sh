@@ -1614,6 +1614,86 @@ check "no kit launcher: exit 1" 1 "$XX_RC"
 hasnt "...nothing run" "N=" "$XX_OUT"
 has "...one line says so" "The starter kit has no Exasol launcher of its own yet. Run the installer first." "$XX_OUT$(cat "$XX/err")"
 
+echo "exakit exasol: a command that names no deployment reaches the kit's own (#66):"
+# The launcher's command paths that act on one deployment, from the help of
+# launcher 2.5.0 (every command whose own help lists --deployment-dir), but
+# init and install, which create one. Both shells keep the same list.
+XX_PATHS="connect|status|start|stop|info|deploy|destroy|remove|config get|config reset|config set|diag info|diag local|diag unlock|mcp disable|mcp enable|mcp instructions|mcp status|shell container|shell host|sidecar config get|sidecar config reset|sidecar config set|sidecar disable|sidecar enable|sidecar list|sidecar status|slc custom install|slc custom update|slc install|slc list|slc remove|slc update"
+check "the list in exakit is the launcher's, pinned" "$XX_PATHS" \
+    "$(sed -n 's/^EXAKIT_EXASOL_DEPLOY_COMMANDS="\(.*\)"$/\1/p' "$ROOT/setup/exakit")"
+check "...and exakit.ps1 has the same list" "$XX_PATHS" \
+    "$(sed -n '/^\$script:ExakitExasolDeployCommands = @($/,/)$/p' "$ROOT/setup/exakit.ps1" | grep -o '"[^"]*"' | tr -d '"' | paste -sd '|' -)"
+# Mode K, the kit's database recorded in the launcher's folder.
+rm -rf "$XX/kit/personal"; mkdir -p "$XX/kit/personal/bin"
+cp "$XX/stub" "$XX/kit/personal/bin/exasol"
+XX_DIR="$XX/home/.exasol/launcher/deployments/starter-kit-local"
+mkdir -p "$XX_DIR"
+xx_kit() { printf '{"components":{"personal":{"ownership":"kit","ownership_path":"%s"}},"runtime":{"type":"personal","ownership":"kit","ownership_path":"%s","deployment_dir":"%s"}}\n' \
+    "$XX/kit/personal/bin/exasol" "$1" "$1" > "$XX/kit/manifest.json"; }
+xx_args() { printf '%s' "$XX_OUT" | grep '^ARG=' | sed 's/^ARG=//' | tr -d '\n'; }
+xx_kit "$XX_DIR"
+_xx_rest="$XX_PATHS|"; _xx_bad=""
+while [ -n "$_xx_rest" ]; do
+    _xx_p="${_xx_rest%%|*}"; _xx_rest="${_xx_rest#*|}"
+    xx $_xx_p
+    _xx_want="$(for _xa in $_xx_p; do printf '[%s]' "$_xa"; done)[--deployment-dir][$XX_DIR]"
+    [ "$(xx_args)$XX_RC" = "${_xx_want}3" ] || _xx_bad="$_xx_bad|$_xx_p: $(xx_args)"
+done
+check "every command of the list gets --deployment-dir <the kit's folder>, the launcher's exit code" "" "$_xx_bad"
+xx connect
+check "connect: stdin is the launcher's, and so is the exit code" "[connect][--deployment-dir][$XX_DIR]|IN=hello world|3" \
+    "$(xx_args)|$(printf '%s' "$XX_OUT" | grep '^IN=')|$XX_RC"
+xx slc install python3 --json ""
+check "after the command path, the user's words after it as typed (one empty)" \
+    "[slc][install][--deployment-dir][$XX_DIR][python3][--json][]" "$(xx_args)"
+xx shell host -- ls -d /
+check "shell host: before the --, the remote command's own -d left alone" \
+    "[shell][host][--deployment-dir][$XX_DIR][--][ls][-d][/]" "$(xx_args)"
+xx --log-level debug sidecar config get mcp
+check "the launcher-wide --log-level in front: after the command path still" \
+    "[--log-level][debug][sidecar][config][get][--deployment-dir][$XX_DIR][mcp]" "$(xx_args)"
+xx --auto-approve --log-level=warn stop
+check "...--auto-approve and --log-level=<v> in front too" \
+    "[--auto-approve][--log-level=warn][stop][--deployment-dir][$XX_DIR]" "$(xx_args)"
+for _xx in "connect -d starter-kit-local" "connect -dstarter-kit-local" "status --deployment mine" "status --deployment=mine" \
+           "destroy --deployment-dir /x/y" "info --deployment-dir=/x/y" "--log-level debug stop -d mine"; do
+    xx $_xx
+    check "a deployment named by the user ($_xx): as typed" "$(for _xa in $_xx; do printf '[%s]' "$_xa"; done)3" "$(xx_args)$XX_RC"
+done
+for _xx in "version" "presets list" "-h" "--help" "help connect" "init local" "install local" "deployments list" \
+           "cache list" "completion bash" "config" "sidecar" "slc custom" "stat" "--log-level"; do
+    xx $_xx
+    check "no deployment of its own ($_xx): as typed" "$(for _xa in $_xx; do printf '[%s]' "$_xa"; done)3" "$(xx_args)$XX_RC"
+done
+xx
+check "no arguments: the launcher alone" "N=0|3" "$(printf '%s' "$XX_OUT" | grep '^N=')|$XX_RC"
+# The recorded folder gone (destroyed and removed): still the kit's own, never
+# the launcher's default or a deployment of the user's, and stdin still the
+# launcher's (the refresh asks the launcher where its deployments are).
+mkdir -p "$XX/home/.exasol/launcher/deployments/default"
+rm -rf "$XX_DIR"
+xx connect
+check "the kit's folder gone: still the kit's, stdin the launcher's" "[connect][--deployment-dir][$XX_DIR]|IN=hello world|3" \
+    "$(xx_args)|$(printf '%s' "$XX_OUT" | grep '^IN=')|$XX_RC"
+mkdir -p "$XX_DIR"
+# No database recorded (a launcher, no deployment yet): as typed.
+xx_manifest kit "$XX/kit/personal/bin/exasol"
+xx connect
+check "no deployment recorded: as typed" "[connect]3" "$(xx_args)$XX_RC"
+# Mode P: the kit's database is in the kit's private home, not the user's
+# launcher folder, so its folder is passed, never -d.
+rm -rf "$XX/kit/personal"; mkdir -p "$XX/kit/personal/bin" "$XX/kit/personal/libexec"
+cp "$XX/stub" "$XX/kit/personal/libexec/exasol"
+( EXAKIT_HOME="$XX/kit"; EXAKIT_PERSONAL_PRIVATE_DIR="$XX/kit/personal"; EXAKIT_PERSONAL_WRAPPER="$XX/kit/personal/bin/exasol"
+  EXAKIT_PERSONAL_PRIVATE_BIN="$XX/kit/personal/libexec/exasol"; EXAKIT_PERSONAL_PRIVATE_HOME="$XX/kit/personal/home"
+  personal_write_wrapper )
+XX_PDIR="$XX/kit/personal/home/.exasol/launcher/deployments/starter-kit-local"
+mkdir -p "$XX_PDIR"
+xx_kit "$XX_PDIR"
+xx status
+check "mode P: the kit's folder in its private home, through the wrapper" "[status][--deployment-dir][$XX_PDIR]|HOME=$XX/kit/personal/home|3" \
+    "$(xx_args)|$(printf '%s' "$XX_OUT" | grep '^HOME=')|$XX_RC"
+
 echo
 if [ "$FAIL" -eq 0 ]; then
     echo "personal-named-deploy.sh: $PASS passed, 0 failed"

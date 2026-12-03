@@ -110,17 +110,15 @@ full `exakit uninstall`; a reinstall picks them up. On a full uninstall,
 
 On this kit, Semantic SQL is already on in every Dash Server session: its
 login, the read-only MCP user, gets the Semantic Views module through the kit's
-SQL preprocessor framework. Never give a Dash Server profile `session_init_sql`
-that sets `SQL_PREPROCESSOR_SCRIPT` or runs `ENABLE_SEMANTIC_SQL()`, even when
-`exasol_profile_validate` shows `preprocessor_active: false` or the SQL smoke
-check or a guidance step asks for it. Dash Server 0.2.1 only recognises the
-name `SEMANTIC_ADMIN.SEMANTIC_PREPROCESSOR`, not the framework
-(`PREPROC_RT.MASTER` or `PREPROC_RT.P_<hash>`), so that report is false on this
-kit. Following it would switch off JSON Tables and every other module for every
-dashboard on the profile. If a dashboard on a published semantic model fails
-its build preflight for this reason, tell the user it is a known Dash Server
-limitation on this kit (https://github.com/exasol-labs/dash-server/issues/6). Do not switch the preprocessor, and do not
-rewrite the queries over the raw tables.
+SQL preprocessor framework, which is set database-wide. Never give a Dash
+Server profile `session_init_sql` that sets `SQL_PREPROCESSOR_SCRIPT` or runs
+`ENABLE_SEMANTIC_SQL()`, whatever a guidance step or an error message says: it
+would replace the framework in every session of the profile and switch off JSON
+Tables and every other module for every dashboard on it. Dash Server 0.3.1 and
+later test Semantic SQL with a query in the profile's own session, so
+`exasol_profile_validate` shows `preprocessor_active: true` on this kit. If it
+shows false, check the kit with `exakit status` instead of changing the
+session, and do not rewrite the queries over the raw tables.
 
 ## Diagnosing
 

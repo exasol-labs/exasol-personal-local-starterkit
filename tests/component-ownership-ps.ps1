@@ -635,5 +635,79 @@ exit 0
         'True|personal 2.4.0 is installed and this kit installs 2.5.0 - updating it' (& $stepRun '2.4.0')
     Check 'a done launcher step at the pin: skipped as before' 'False|' (& $stepRun '2.5.0')
     Check 'a done launcher step ahead of the pin: skipped, never downgraded' 'False|' (& $stepRun '2.6.0')
+    # A USER'S OWN EXAPUMP TOO OLD FOR STEP 3 (0.3.2): below components.exapump.min_version the installer
+    # updates it through its owner first. One it cannot update is left as it is, and the kit installs and uses
+    # its own in the kit's bin folder. Never removed, never moved, never the kit's. The download and its pinned
+    # digest are stand-ins. Twin of the _floor_case checks in component-ownership.sh.
+    $floorRun = {
+        param([string]$Have, [string]$Mode)
+        $script:manifest = @{}
+        $floorDir = Join-Path $work ('floor-' + [guid]::NewGuid().ToString('N'))
+        $userDir = Join-Path $floorDir 'user'
+        if ($Mode -eq 'cargo') { $userDir = Join-Path $floorDir '.cargo\bin' }
+        $kitBin = Join-Path $floorDir 'kitbin'
+        New-Item -ItemType Directory -Force $userDir, $kitBin | Out-Null
+        $script:floorPump = Join-Path $userDir 'exapump.ps1'
+        Set-Content $script:floorPump "Write-Output 'exapump $Have'"
+        $script:floorRelease = Join-Path $floorDir 'release.ps1'
+        Set-Content $script:floorRelease "Write-Output 'exapump 0.14.2'"
+        $script:floorCalls = New-Object System.Collections.ArrayList
+        $script:floorSaid = New-Object System.Collections.ArrayList
+        $script:floorBefore = (Get-FileHash $script:floorPump).Hash
+        $pathWas = $env:PATH; $cargoWas = $env:CARGO_HOME; $binWas = $env:EXAKIT_EXAPUMP_BIN
+        $env:PATH = $userDir + [IO.Path]::PathSeparator + $env:PATH
+        $env:CARGO_HOME = Join-Path $floorDir '.cargo'
+        $env:EXAKIT_EXAPUMP_BIN = $null
+        try {
+            & {
+                $script:BinDir = $kitBin
+                $script:ExapumpBinPath = Join-Path $kitBin 'exapump.ps1'
+                $script:ExapumpVersion = '0.14.2'
+                $script:ExapumpMinVersionFallback = '0.9.2'
+                $script:ExapumpRepo = 'exasol-labs/exapump'
+                $cliAst = [Management.Automation.Language.Parser]::ParseFile((Join-Path $repo 'setup/lib/exapump.ps1'), [ref]$null, [ref]$null)
+                Invoke-Expression ($cliAst.Find({ param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Get-ExapumpCli' }, $true)).Extent.Text
+                function Info($m) { [void]$script:floorSaid.Add("info: $m") }
+                function Ok($m) { [void]$script:floorSaid.Add("ok: $m") }
+                function Warn2($m) { [void]$script:floorSaid.Add("warn: $m") }
+                function Confirm-ExakitOnPath($p) { }
+                function Get-ExapumpAssetName { 'exapump-0.14.2-windows-x86_64.exe' }
+                function Get-ExapumpExpectedSha256($a) { Get-ExakitSha256 $script:floorRelease }
+                function Get-ExakitFile { param([string]$Url, [string]$Dest, [switch]$Soft)
+                    [void]$script:floorCalls.Add("download $Url"); Copy-Item -Force $script:floorRelease $Dest; if ($Soft) { return $true } }
+                function cargo { }
+                function Invoke-ExakitLogged { param([string]$Cmd, [Parameter(ValueFromRemainingArguments)]$CmdArgs)
+                    [void]$script:floorCalls.Add("$Cmd $($CmdArgs -join ' ')"); Set-Content $script:floorPump "Write-Output 'exapump 0.14.2'"; return 0 }
+                if ($Mode -eq 'readonly') { function Test-ExakitFolderWritable([string]$Folder) { $false } }
+                Install-Exapump
+                $script:floorCli = Get-ExapumpCli
+                # Asked here: the ownership check compares the receipt with what Get-ExapumpCli answers.
+                $script:floorOwner = Get-ExakitComponentOwnership exapump
+                $script:floorKitCopy = Test-Path -LiteralPath $script:ExapumpBinPath
+            }
+        } finally { $env:PATH = $pathWas; $env:CARGO_HOME = $cargoWas; $env:EXAKIT_EXAPUMP_BIN = $binWas }
+        return $floorDir
+    }
+    $floorDir = & $floorRun '0.9.1' 'plain'
+    Check 'old user exapump in a folder they can write to: updated where it is, before the kit uses it' `
+        "$($script:floorPump)|user|$($script:floorPump)|0.14.2|False" `
+        "$($script:floorCli)|$($script:floorOwner)|$(Get-ExakitManifestValue 'components.exapump.path')|$(Get-ExakitManifestValue 'components.exapump.version')|$($script:floorKitCopy)"
+    Check '...with the verified release' (Get-FileHash $script:floorRelease).Hash (Get-FileHash $script:floorPump).Hash
+    Check '...and says why' 'True' ($script:floorSaid -contains "info: Your exapump 0.9.1 is older than 0.9.2, which the kit needs, so the kit updates it with the kit's verified download.")
+    $floorDir = & $floorRun '0.9.1' 'cargo'
+    Check 'old cargo exapump: rebuilt from the release tag before the kit uses it' `
+        "cargo install --git https://github.com/exasol-labs/exapump --tag v0.14.2 --locked --force exapump|$($script:floorPump)|user" `
+        "$($script:floorCalls -join ';')|$($script:floorCli)|$($script:floorOwner)"
+    $floorDir = & $floorRun '0.9.1' 'readonly'
+    $kitCopy = Join-Path $floorDir 'kitbin\exapump.ps1'
+    Check 'old user exapump the kit cannot update: the kit installs its own and uses that' `
+        "$kitCopy|kit|$kitCopy|True" `
+        "$($script:floorCli)|$($script:floorOwner)|$(Get-ExakitManifestValue 'components.exapump.path')|$($script:floorKitCopy)"
+    Check '...the user''s file is untouched' $script:floorBefore (Get-FileHash $script:floorPump).Hash
+    Check '...one line says so' 'True' ($script:floorSaid -contains 'info: Your exapump 0.9.1 is older than 0.9.2, which the kit needs. The kit uses its own exapump instead and leaves yours as it is.')
+    $floorDir = & $floorRun '0.9.2' 'plain'
+    Check 'a user exapump at the floor is used as it is: nothing runs, nothing downloads' `
+        "$($script:floorPump)|user|0.9.2||$($script:floorBefore)" `
+        "$($script:floorCli)|$($script:floorOwner)|$(Get-ExakitManifestValue 'components.exapump.version')|$($script:floorCalls -join ';')|$((Get-FileHash $script:floorPump).Hash)"
     Write-Host "$script:PASS PowerShell ownership checks passed"
 } finally { Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue }

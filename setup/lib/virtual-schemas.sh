@@ -510,8 +510,11 @@ _exakit_vs_cancelled() {
 #   - The terminal's own state comes back, on Ctrl-C too.
 _exakit_vs_hidden_line() {
     _EVH_LINE=""
+    # Keys typed before the question are dropped; a step's hold is lifted for
+    # the answer and comes back after it (_ui_input_pause/_ui_input_resume).
+    command -v _ui_input_pause >/dev/null 2>&1 && _ui_input_pause
     _evh_saved="$(stty -g 2>/dev/null)"
-    stty -echo -icanon min 1 time 0 2>/dev/null || return 2
+    stty -echo -icanon min 1 time 0 2>/dev/null || { command -v _ui_input_resume >/dev/null 2>&1 && _ui_input_resume; return 2; }
     # The caller's own traps are put back afterwards, not cleared.
     _evh_prev_int="$(trap -p INT)"; _evh_prev_term="$(trap -p TERM)"
     trap 'stty "${_evh_saved:-echo icanon}" 2>/dev/null; printf "\n"; _exakit_vs_interrupted "$_evh_prev_int"' INT
@@ -538,6 +541,7 @@ _exakit_vs_hidden_line() {
     # (VMIN 0, VTIME 1 - a read then returns empty, and cat stops).
     stty min 0 time 1 2>/dev/null && cat > /dev/null 2>&1
     stty "${_evh_saved:-echo icanon}" 2>/dev/null
+    command -v _ui_input_resume >/dev/null 2>&1 && _ui_input_resume
     trap - INT TERM
     [ -n "$_evh_prev_int" ] && eval "$_evh_prev_int"
     [ -n "$_evh_prev_term" ] && eval "$_evh_prev_term"
@@ -593,8 +597,10 @@ _exakit_vs_esc_rest() {
 # Ctrl-C too.
 _exakit_vs_key() {
     _EVK=""
+    # Keys typed before the question are dropped (_ui_input_pause).
+    command -v _ui_input_pause >/dev/null 2>&1 && _ui_input_pause
     _evk_saved="$(stty -g 2>/dev/null)"
-    stty -echo -icanon min 1 time 0 2>/dev/null || return 2
+    stty -echo -icanon min 1 time 0 2>/dev/null || { command -v _ui_input_resume >/dev/null 2>&1 && _ui_input_resume; return 2; }
     _evk_prev_int="$(trap -p INT)"; _evk_prev_term="$(trap -p TERM)"
     trap 'stty "${_evk_saved:-echo icanon}" 2>/dev/null; printf "\n"; _exakit_vs_interrupted "$_evk_prev_int"' INT
     trap 'stty "${_evk_saved:-echo icanon}" 2>/dev/null; printf "\n"; _exakit_vs_interrupted "$_evk_prev_term"' TERM
@@ -616,6 +622,7 @@ _exakit_vs_key() {
     # What is still pending - the rest of a paste typed here - answers nothing.
     stty min 0 time 1 2>/dev/null && cat > /dev/null 2>&1
     stty "${_evk_saved:-echo icanon}" 2>/dev/null
+    command -v _ui_input_resume >/dev/null 2>&1 && _ui_input_resume
     trap - INT TERM
     [ -n "$_evk_prev_int" ] && eval "$_evk_prev_int"
     [ -n "$_evk_prev_term" ] && eval "$_evk_prev_term"
@@ -938,9 +945,9 @@ _exakit_vs_run() {
 # one line-by-line answer on stdout. With marks (someone is answering: not
 # --yes, --dry-run or --json) a required question ends in a red * (a plain *
 # without colour; _exakit_vs_legend says what it means), and an empty answer to
-# it is refused ("<label> is required") and asked again; an optional one shows
-# only its default. Without marks, it is prompt_text as it always was. ⇄ twin:
-# Read-ExakitVsLineAnswer.
+# it is refused ("<label> is required", or [empty] with [names] in green) and
+# asked again; an optional one shows only its default. Without marks, it is
+# prompt_text as it always was. ⇄ twin: Read-ExakitVsLineAnswer.
 _exakit_vs_prompt() {
     [ -n "$4" ] || { prompt_text "$1" "$2"; return 0; }
     _evq_mark=""; [ -n "$3" ] && _evq_mark=" ${UI_ERR:-}*${UI_RESET:-}"
@@ -950,7 +957,47 @@ _exakit_vs_prompt() {
         [ -n "$(_exakit_prompt_tty)" ] || { printf '%s\n' "$2"; return 0; }
         _evq_v="$(prompt_text "$1$_evq_mark" "$2")"
         if [ -n "$_evq_v" ] || [ -z "$3" ]; then printf '%s\n' "$_evq_v"; return 0; fi
-        error "${5:-$1} is required"
+        if [ -n "${6:-}" ]; then
+            # shellcheck disable=SC2086 — the names are source names, one word each
+            _exakit_vs_name_error "$6" ${7:-}
+        else
+            error "${5:-$1} is required"
+        fi
+    done
+}
+
+# _exakit_vs_line_name <marks:1|""> [connector] — the source name asked line by
+# line, on stdout: what was typed made a valid name by the engine (cli.py
+# name), the name it became said in one dim line when it is not what was typed
+# ("Saved as my_db (from My-DB)."), and asked again when nothing can be made of
+# it, or when the name it became is a source already (the form's refusal: only
+# a name typed exactly takes a source's record).
+# Empty when nothing was typed: the plan then refuses it, as it always did.
+# ⇄ twin: Read-ExakitVsLineName.
+_exakit_vs_line_name() {
+    while :; do
+        _eln_v="$(_exakit_vs_prompt "Name (alias) for this connection (lower case, e.g. sales)" "" 1 "$1" \
+            "Name (alias) for this connection" "Give the connection a name (alias), for example sales." sales)"
+        [ -n "$_eln_v" ] || { printf '\n'; return 0; }
+        _eln_out="$(printf '%s' "$_eln_v" | exakit_vs_engine name ${2:+"$2"} 2>>"${EXAKIT_LOG_FILE:-/dev/null}")"
+        _eln_res="$(printf '%s\n' "$_eln_out" | sed -n 's/^RESULT //p' | tail -1)"
+        if [ -n "$_eln_res" ]; then
+            _eln_name="$(printf '%s' "$_eln_res" | run_python_any -c 'import json,sys; print(json.load(sys.stdin)["value"])')"
+            if [ -n "$_eln_name" ] && [ "$_eln_name" != "$_eln_v" ]; then
+                printf '    %s%s%s\n' "${UI_DIM:-}" \
+                    "$(_exakit_vs_green "Saved as $_eln_name (from $_eln_v)." "${UI_DIM:-}" "$_eln_name")" "${UI_RESET:-}" >&2
+                _exakit_log_file "INFO  Saved as $_eln_name (from $_eln_v)."
+            fi
+            printf '%s\n' "${_eln_name:-$_eln_v}"
+            return 0
+        fi
+        _eln_why="$(printf '%s\n' "$_eln_out" | sed -n 's/^FAIL //p' | head -1)"
+        # The engine could not run: the name as typed, the plan says the rest.
+        [ -n "$_eln_why" ] || { printf '%s\n' "$_eln_v"; return 0; }
+        # shellcheck disable=SC2046 — the names are source names, one word each
+        _exakit_vs_name_error "$_eln_why" $(printf '%s\n' "$_eln_out" | sed -n 's/^NAMES //p' | head -1)
+        # Nobody to ask again (no terminal): the plan refuses it.
+        [ -n "$(_exakit_prompt_tty)" ] || { printf '%s\n' "$_eln_v"; return 0; }
     done
 }
 
@@ -1211,6 +1258,35 @@ print(json.load(sys.stdin).get("public_ip") or "none")' 2>/dev/null)"
 # green (the colour the Tip gives the IP); as it is without colour.
 _exakit_vs_cmd() {
     printf '%s%s%s' "${UI_ACCENT:-}" "$1" "${UI_RESET:-}"
+}
+
+# _exakit_vs_green <text> <base> <names...> — the text with each name in the
+# kit's green (_exakit_vs_cmd), where it stands as a word of its own: after a
+# space or at the start, before a space, . , ) or the end. <base> is the colour
+# the rest of the text is in (UI_DIM, or empty), taken up again after each
+# name. Without colour, the text as it is. Names are source names (a-z, 0-9,
+# _), never quoted. ⇄ twin: Format-ExakitVsGreen.
+_exakit_vs_green() {
+    _evg_t=" $1 "; _evg_b="$2"; shift 2
+    if [ -n "${UI_ACCENT:-}" ]; then
+        for _evg_n in "$@"; do
+            [ -n "$_evg_n" ] || continue
+            for _evg_s in ' ' '.' ',' ')'; do
+                _evg_t="${_evg_t// $_evg_n$_evg_s/ $UI_ACCENT$_evg_n$UI_RESET$_evg_b$_evg_s}"
+            done
+        done
+    fi
+    _evg_t="${_evg_t# }"
+    printf '%s' "${_evg_t% }"
+}
+
+# _exakit_vs_name_error <text> <names...> — error()'s line, the names in it
+# green (_exakit_vs_green); the log keeps the plain words. ⇄ twin:
+# Write-ExakitVsNameError.
+_exakit_vs_name_error() {
+    _ene_t="$1"; shift
+    printf '      %s%s%s %s\n' "${UI_ERR:-}" "${UI_CROSS:-[x]}" "${UI_RESET:-}" "$(_exakit_vs_green "$_ene_t" "" "$@")" >&2
+    _exakit_log_file "ERROR $_ene_t"
 }
 
 # _exakit_vs_info_cmds <text> — an info line whose "exakit stop" and "exakit
@@ -1487,7 +1563,8 @@ $_evp_id"
 # field still to answer is dim, with its default; an answered one is ticked -
 # or, in the summary (numbered), numbered for the reader to pick - and says so
 # when a pasted connection string gave it. What the engine said about that
-# string (_EVT_NOTES) stays under the panel while the form is open.
+# string (_EVT_NOTES) stays under the panel while the form is open, under the
+# name a typed one became (_EVT_SAVED_AS, from _EVT_SAVED_FROM).
 _exakit_vs_tui_frame() {
     _EVT_BUF=""; _EVT_BUF_N=0
     _evf_t=" $1 "
@@ -1573,6 +1650,17 @@ _exakit_vs_tui_frame() {
     fi
     _EVT_BUF="$_EVT_BUF  $UI_ACCENT$UI_BL${_EVT_HR:0:$_EVT_IN}$UI_BR$UI_RESET"$'\n'
     _EVT_BUF_N=$(( _EVT_BUF_N + 1 ))
+    # The name typed made a valid one (cli.py field name): what it became,
+    # one dim line, the name green.
+    if [ -n "${_EVT_SAVED_AS:-}" ]; then
+        _ui_wrap "Saved as $_EVT_SAVED_AS (from $_EVT_SAVED_FROM)." $(( _EVT_COLS - 6 ))
+        _evf_k=0
+        while [ "$_evf_k" -lt "$_UI_WRAP_N" ]; do
+            _EVT_BUF="$_EVT_BUF    $UI_DIM$(_exakit_vs_green "${_UI_WRAP[$_evf_k]}" "$UI_DIM" "$_EVT_SAVED_AS")$UI_RESET"$'\n'
+            _EVT_BUF_N=$(( _EVT_BUF_N + 1 ))
+            _evf_k=$(( _evf_k + 1 ))
+        done
+    fi
     [ -n "${_EVT_NOTES:-}" ] || return 0
     while IFS= read -r _evf_note; do
         [ -n "$_evf_note" ] || continue
@@ -1607,8 +1695,9 @@ _exakit_vs_tui_draw() {
     _EVT_ON_SCREEN="$_EVT_BUF_N"
 }
 
-# _exakit_vs_tui_say <mark> <text> — a line under the panel (a refused answer and
-# why), wrapped to the terminal and counted for the next redraw.
+# _exakit_vs_tui_say <mark> <text> [names...] — a line under the panel (a refused
+# answer and why), wrapped to the terminal and counted for the next redraw; the
+# names in it green (_exakit_vs_green).
 # _exakit_vs_read_wrap <"Read: <string>"> <width> - a connection string shown
 # back, into _UI_WRAP as _ui_wrap fills it: whole when it fits, else broken only
 # after a separator (& ; ? /), each continuation under the string; a stretch
@@ -1638,14 +1727,18 @@ _exakit_vs_read_wrap() {
 }
 
 _exakit_vs_tui_say() {
-    case "$2" in
-        "Read: "*) _exakit_vs_read_wrap "$2" $(( _EVT_COLS - 8 )) ;;
-        *) _ui_wrap "$2" $(( _EVT_COLS - 8 )) ;;
+    _evs_mark="$1"; _evs_text="$2"; shift 2
+    case "$_evs_text" in
+        "Read: "*) _exakit_vs_read_wrap "$_evs_text" $(( _EVT_COLS - 8 )) ;;
+        *) _ui_wrap "$_evs_text" $(( _EVT_COLS - 8 )) ;;
     esac
     _evs_k=0
     while [ "$_evs_k" -lt "$_UI_WRAP_N" ]; do
-        if [ "$_evs_k" -eq 0 ]; then printf '    %s %s\n' "$1" "${_UI_WRAP[$_evs_k]}"
-        else printf '      %s\n' "${_UI_WRAP[$_evs_k]}"; fi
+        # [names...]: green, once the line is wrapped (a colour code is no column).
+        _evs_line="${_UI_WRAP[$_evs_k]}"
+        [ "$#" -gt 0 ] && _evs_line="$(_exakit_vs_green "$_evs_line" "" "$@")"
+        if [ "$_evs_k" -eq 0 ]; then printf '    %s %s\n' "$_evs_mark" "$_evs_line"
+        else printf '      %s\n' "$_evs_line"; fi
         _evs_k=$(( _evs_k + 1 ))
     done
     _EVT_ON_SCREEN=$(( _EVT_ON_SCREEN + _UI_WRAP_N ))
@@ -1673,15 +1766,21 @@ _exakit_vs_tui_ask() {
     fi
     # The prompt goes through readline (-p), its colour marked invisible
     # (\001..\002), so editing and history redraw it in the right place.
+    # Keys typed before the question are dropped (_ui_input_pause).
+    command -v _ui_input_pause >/dev/null 2>&1 && _ui_input_pause
     IFS= read -r -e -p "  $2: " _EVT_ANSWER; _eva_rc=$?
+    command -v _ui_input_resume >/dev/null 2>&1 && _ui_input_resume
     _EVT_ON_SCREEN=$(( _EVT_ON_SCREEN + $(_exakit_vs_tui_rows $(( ${#1} + 4 + ${#_EVT_ANSWER} )) readline) ))
     return "$_eva_rc"
 }
 
 # _exakit_vs_tui_yes <question> — y/N, counted like any line under the panel.
 _exakit_vs_tui_yes() {
+    # Keys typed before the question are dropped (_ui_input_pause).
+    command -v _ui_input_pause >/dev/null 2>&1 && _ui_input_pause
     printf '  %s%s [y/N]%s ' "$UI_ASK" "$1" "$UI_RESET"
     IFS= read -r _ety_a || _ety_a=""
+    command -v _ui_input_resume >/dev/null 2>&1 && _ui_input_resume
     _EVT_ON_SCREEN=$(( _EVT_ON_SCREEN + 1 ))
     case "$_ety_a" in y|Y|yes|YES|Yes) return 0 ;; *) return 1 ;; esac
 }
@@ -1767,6 +1866,9 @@ _exakit_vs_tui_radio() {
     trap '_ui_interrupted INT _UI_MENU_PREV' INT
     trap '_ui_interrupted TERM _UI_MENU_PREV' TERM
     _etc_drawn=0; _etc_rc=0
+    # Only keys pressed once the question is up answer it (_ui_input_drain).
+    command -v _ui_input_drain >/dev/null 2>&1 && _ui_input_drain
+    command -v _ui_input_menu_begin >/dev/null 2>&1 && _ui_input_menu_begin
     while :; do
         _etc_frame="  ${UI_ASK}?${UI_RESET} ${UI_BOLD}$(_ui_fit_row "$_etc_q" 4 "$_etc_cols")${UI_RESET}"$'\n'
         _etc_i=0
@@ -1804,6 +1906,7 @@ _exakit_vs_tui_radio() {
     done
     # Answered: the question and its rows go - nothing of them stays printed.
     printf '\r\033[%dA\033[0J' "$_etc_drawn"
+    command -v _ui_input_menu_end >/dev/null 2>&1 && _ui_input_menu_end
     if [ -n "$_UI_MENU_PREV_INT" ]; then eval "$_UI_MENU_PREV_INT"; else trap - INT; fi
     if [ -n "$_UI_MENU_PREV_TERM" ]; then eval "$_UI_MENU_PREV_TERM"; else trap - TERM; fi
     return "$_etc_rc"
@@ -1894,6 +1997,10 @@ _exakit_vs_tui_field() {
         _etf_v="${_EVT_ANSWER:-$_etf_def}"
         case "$_etf_v" in "~/"*) _etf_v="$HOME/${_etf_v#\~/}" ;; esac
         if [ -z "$_etf_v" ]; then
+            if [ "$_etf_k" = source-name ]; then
+                _exakit_vs_tui_say "$UI_ERR$UI_CROSS$UI_RESET" "Give the connection a name (alias), for example sales." sales
+                continue
+            fi
             if [ -n "$_etf_req" ]; then
                 _exakit_vs_tui_say "$UI_ERR$UI_CROSS$UI_RESET" "${_EVT_LABF[$_etf_i]} is required"
                 continue
@@ -1921,17 +2028,40 @@ _exakit_vs_tui_field() {
         done
         printf '%s' "$_etf_v" | exakit_vs_engine "$@" > "$_EVT_DIR/field" 2>>"${EXAKIT_LOG_FILE:-/dev/null}"
         if [ $? -eq 0 ]; then
-            _etf_v="$(_exakit_vs_result "$_EVT_DIR/field" | run_python_any -c 'import json,sys; print(json.load(sys.stdin)["value"])')"
+            _etf_typed="$_etf_v"
+            # The stored value, then what the engine says of it, if anything
+            # (a MongoDB URI kept without its user and password).
+            _etf_r="$(_exakit_vs_result "$_EVT_DIR/field" | run_python_any -c 'import json,sys; r = json.load(sys.stdin); print(r["value"]); print(r.get("note", ""))')"
+            _etf_v="$_etf_r"; _etf_nt=""
+            case "$_etf_r" in *$'\n'*) _etf_v="${_etf_r%%$'\n'*}"; _etf_nt="${_etf_r#*$'\n'}" ;; esac
             if [ "$_etf_k" = source-name ]; then
+                # The engine made it a valid name (My-DB is my_db): taken as
+                # that, checked against this list as that, and shown.
                 case " ${_EVT_TAKEN:-} " in *" $_etf_v "*)
-                    _exakit_vs_tui_say "$UI_ERR$UI_CROSS$UI_RESET" "$_etf_v is already the name of another source in this list"
+                    _exakit_vs_tui_say "$UI_ERR$UI_CROSS$UI_RESET" "$_etf_v is already the name of another source in this list. Choose another name." "$_etf_v"
                     continue ;;
+                esac
+                # Enter on the name already given keeps what was said about it.
+                if [ -n "$_EVT_ANSWER" ]; then
+                    _EVT_SAVED_AS=""; _EVT_SAVED_FROM=""
+                    _etf_typed="$(printf '%s' "$_etf_typed" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+                    if [ "$_etf_v" != "$_etf_typed" ]; then _EVT_SAVED_AS="$_etf_v"; _EVT_SAVED_FROM="$_etf_typed"; fi
+                fi
+            fi
+            # That note stays under the panel while the form is open, once.
+            if [ -n "$_etf_nt" ]; then
+                case "${_EVT_NOTES:-}" in
+                    *"INFO $_etf_nt"*) ;;
+                    *) _EVT_NOTES="${_EVT_NOTES:+$_EVT_NOTES
+}INFO $_etf_nt" ;;
                 esac
             fi
             _EVT_VAL[$_etf_i]="$_etf_v"
             break
         fi
-        _exakit_vs_tui_say "$UI_ERR$UI_CROSS$UI_RESET" "$(sed -n 's/^FAIL //p' "$_EVT_DIR/field" | head -1)"
+        # shellcheck disable=SC2046 — the names are source names, one word each
+        _exakit_vs_tui_say "$UI_ERR$UI_CROSS$UI_RESET" "$(sed -n 's/^FAIL //p' "$_EVT_DIR/field" | head -1)" \
+            $(sed -n 's/^NAMES //p' "$_EVT_DIR/field" | head -1)
     done
     _EVT_DONE[$_etf_i]=1
     # Changed by hand, it is no longer what the connection string said.
@@ -2296,7 +2426,8 @@ $(grep -E '^(WARN|INFO) ' "$_EVT_DIR/paste" | _exakit_vs_paste_typed)"
 # _exakit_vs_tui_named <message> — the field a plan's refusal names: its index
 # when it names one, -2 when it names several, -1 when none. Input names count
 # first, as whole words in any case ("host", "tls=verify", "URI"; the source
-# name as "source name", not the bare word); only when none is named, the
+# name as "source name", not the bare word, or by the refusal of a --name that
+# is not one: "My-DB is not a valid name. Use my_db."); only when none is named, the
 # labels, the same way ("Port" is not "report"). Twin of Find-ExakitVsTuiNamed.
 _exakit_vs_tui_named() {
     run_python_any - "$_EVT_DIR/fields" "$1" <<'PY' 2>/dev/null || printf '%s\n' -1
@@ -2306,6 +2437,9 @@ text = sys.argv[2]
 def named(word):
     return bool(word) and re.search(r"(?<![A-Za-z0-9_])%s(?![A-Za-z0-9_])" % re.escape(word), text, re.I) is not None
 hits = [i for i, (name, _, kind) in enumerate(fields) if named("source name" if kind == "source-name" else name)]
+# A name given with --name that is not one (sources.name_refusal): the source name's.
+if re.search(r" is not a valid name\. Use [a-z0-9_]+\.$|^Use at least one letter or digit", text):
+    hits += [i for i, (_, _, kind) in enumerate(fields) if kind == "source-name" and i not in hits]
 if not hits:
     hits = [i for i, (_, label, _) in enumerate(fields) if named(label)]
 print(hits[0] if len(hits) == 1 else (-2 if hits else -1))
@@ -2408,6 +2542,7 @@ PY
     _evo_label=""
     _EVT_NAME=(); _EVT_LAB=(); _EVT_LABF=(); _EVT_KIND=(); _EVT_REQ=(); _EVT_DEF=(); _EVT_CH=(); _EVT_VAL=(); _EVT_DONE=()
     _EVT_FROM=(); _EVT_NOTES=""; _EVT_DRAFT=(); _EVT_HINT=(); _EVT_DRAFTED=(); _EVT_DRAFTSRC=()
+    _EVT_SAVED_AS=""; _EVT_SAVED_FROM=""
     _EVT_Q=(); _EVT_CHN=(); _EVT_CHH=()
     _EVT_NF=0; _EVT_LW=0
     while IFS='|' read -r _evo_n _evo_l _evo_k _evo_r _evo_d _evo_c _evo_dr _evo_pr _evo_q _evo_cn _evo_ch _evo_h; do
@@ -2768,10 +2903,12 @@ PY
 # alive, over the lines it replaces.
 _exakit_vs_tui_live() {
     _etl_state="$1"; UI_TABLE_LINES="$2"; shift 2
-    # Keys pressed while it runs are neither echoed into the frame nor kept: an
+    # Keys pressed while it runs are not kept, and an Enter moves no line: an
     # impatient Enter must not land in the table, nor answer the next question.
+    # The hold's own mode (_UI_HOLD_FLAGS: nothing echoed, no password icon at
+    # the cursor), as in _ui_input_hold.
     _etl_tty="$(stty -g 2>/dev/null)"
-    stty -echo 2>/dev/null
+    stty ${_UI_HOLD_FLAGS:--echo -icanon min 1 time 0} 2>/dev/null
     _etl_live=0
     ui_table_begin "$_etl_state" && _etl_live=1
     _EVT_LIVE="$_etl_live"
@@ -3394,7 +3531,7 @@ $2"; EXAKIT_VS_GIVEN="$EXAKIT_VS_GIVEN ${2%%=*}" ;;
     # resolve orders them here without it.
     if [ -z "$_cc_name" ] && [ "$_cc_json" = 0 ]; then
         [ -n "$_cc_tty" ] || reject "Give the connection a name with --name (lower case, e.g. sales)."
-        _cc_name="$(_exakit_vs_prompt "Name (alias) for this connection (lower case, e.g. sales)" "" 1 "$_cc_ask" "Name (alias) for this connection")"
+        _cc_name="$(_exakit_vs_line_name "$_cc_ask" "$_cc_resolved")"
         # A name typed here can be a source already too: its record answers.
         _exakit_vs_source_exists "$_cc_name" && _cc_live=1
     fi
@@ -3532,7 +3669,7 @@ EOF
 # or not: `exakit source <name>` opens it, and `exakit connect` takes its
 # record on the line-by-line path. ⇄ twin: Test-ExakitVsSourceExists.
 _exakit_vs_source_exists() {
-    case "$1" in ""|[!a-z]*|*[!a-z0-9_]*) return 1 ;; esac
+    case "$1" in ""|[!a-z0-9]*|*[!a-z0-9_]*) return 1 ;; esac
     [ -f "$EXAKIT_HOME/sources/$1/config.json" ]
 }
 
@@ -3708,15 +3845,95 @@ EOF2
     ( cmd_connect "$@" )
 }
 
-# _exakit_vs_source_menu <name> — exakit source <name> at a terminal: the
-# card, then what to do with it; a source that is not ready has its fix
-# first. After each action the card again, its state as it is now; q quits.
-# Returns 0 when the source is gone (removed).
+# --- one screen at a time -----------------------------------------------------
+# At a fancy terminal the picker and a source's menu draw one screen at a time
+# in the terminal's alternate screen (ui_alt_screen_enter), as less does: each
+# list, each card with its menu and each action's result on a clean screen of
+# its own, and the person's own screen back as it was when they leave. Without
+# one (a pipe, UI_FANCY=0) they print as they always have.
+# ⇄ twins: Test-ExakitVsScreenOk, Show-ExakitVsScreenTitle,
+# Wait-ExakitVsScreenBack, Format-ExakitVsScreenPage in virtual-schemas.ps1.
+
+# _exakit_vs_screen_ok — a person at a fancy terminal: both ends a terminal.
+_exakit_vs_screen_ok() {
+    [ -t 1 ] && [ "${UI_FANCY:-0}" = 1 ] && [ -n "$(_exakit_prompt_tty)" ]
+}
+
+# _exakit_vs_screen_title <label> <name> — an action's own screen: clean, and
+# its title, "▸ <label> · <name>", above what the action says.
+_exakit_vs_screen_title() {
+    ui_screen_clear
+    printf '\n  %s▸ %s %s %s%s\n\n' "${UI_BOLD}" "$1" "$(_exakit_vs_mid)" "$2" "${UI_RESET}"
+}
+
+# _exakit_vs_screen_back <where> — the result stays on screen until Enter (or
+# q), the dim line under it says where Enter goes. Only keys pressed once the
+# line is up count (_ui_input_drain); Ctrl-C gives the terminal back first.
+_exakit_vs_screen_back() {
+    printf '\n  %sEnter: back to %s%s' "${UI_DIM}" "$1" "${UI_RESET}"
+    _evsb_tty="$(_exakit_prompt_tty)"
+    if [ -n "$_evsb_tty" ]; then
+        _EVSB_PREV_INT="$(trap -p INT)"; _EVSB_PREV_TERM="$(trap -p TERM)"
+        trap '_ui_interrupted INT _EVSB_PREV' INT
+        trap '_ui_interrupted TERM _EVSB_PREV' TERM
+        _ui_input_drain
+        _ui_input_menu_begin
+        while _ui_menu_key "$_evsb_tty"; do
+            case "$UI_KEY" in ""|q|Q) break ;; esac
+        done
+        _ui_input_menu_end
+        if [ -n "$_EVSB_PREV_INT" ]; then eval "$_EVSB_PREV_INT"; else trap - INT; fi
+        if [ -n "$_EVSB_PREV_TERM" ]; then eval "$_EVSB_PREV_TERM"; else trap - TERM; fi
+    fi
+    printf '\n'
+}
+
+# _exakit_vs_screen_page <output-file> <label> <name> — the reader's lines for
+# an action's output (ui_pager): its title first, then each line as one screen
+# row, cut to the terminal (a line rewritten with \r kept as last written).
+_exakit_vs_screen_page() {
+    printf '\n  %s▸ %s %s %s%s\n\n' "${UI_BOLD}" "$2" "$(_exakit_vs_mid)" "$3" "${UI_RESET}"
+    run_python_any -c 'import re, sys
+cols = max(10, int(sys.argv[2]) - 1)
+esc = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+for line in text.rstrip("\n").split("\n") if text.strip() else []:
+    line = line.rstrip("\r").split("\r")[-1]
+    plain = esc.sub("", line)
+    print(line if len(plain) <= cols else plain[:cols - 1] + "…")' "$1" "$(_ui_term_cols 2>/dev/null || echo 80)" 2>/dev/null
+}
+
+# _exakit_vs_source_menu <name> [back] — exakit source <name> at a terminal:
+# the card, then what to do with it; a source that is not ready has its fix
+# first. After each action the card again, its state as it is now; q quits
+# (back to the list when the picker opened it: [back] is "Sources" then).
+# Returns 0 when the source is gone (removed). One screen at a time
+# (_exakit_vs_screen_ok): the card and its menu on a clean screen, the cursor
+# on the action used last; an action's output on its own screen under its
+# title, until Enter; Tables and columns in the reader (ui_pager).
 _exakit_vs_source_menu() {
-    _evsm_name="$1"
+    _evsm_name="$1"; _evsm_back="${2:-}"
     _evsm_rows="$(mktemp "${TMPDIR:-/tmp}/exakit-vs.XXXXXX")" || { _exakit_vs_no_tmp; return 1; }
+    _evsm_scr=0; _evsm_own=0; _evsm_last=""
+    if _exakit_vs_screen_ok; then
+        _evsm_scr=1
+        ui_alt_screen_enter && _evsm_own=1
+    fi
     while :; do
-        _exakit_vs_card_json "$_evsm_name" || { rm -f "$_evsm_rows"; return 1; }
+        if [ "$_evsm_scr" = 1 ]; then
+            ui_screen_clear
+            # What the engine says is shown on this screen, above the card - or,
+            # when there is no card, where the person will still see it.
+            if ! _exakit_vs_card_json "$_evsm_name" > "$_evsm_rows.said" 2>&1; then
+                if [ "$_evsm_own" = 1 ]; then ui_alt_screen_leave; cat "$_evsm_rows.said"
+                else cat "$_evsm_rows.said"; [ -n "$_evsm_back" ] && _exakit_vs_screen_back "$_evsm_back"; fi
+                rm -f "$_evsm_rows" "$_evsm_rows.said" "$_evsm_rows.out" "$_evsm_rows.page"
+                return 1
+            fi
+            cat "$_evsm_rows.said"; rm -f "$_evsm_rows.said"
+        else
+            _exakit_vs_card_json "$_evsm_name" || { rm -f "$_evsm_rows"; return 1; }
+        fi
         _evsm_card="$EXAKIT_VS_CARD"
         printf '\n'
         _exakit_vs_card "$_evsm_card" menu
@@ -3735,59 +3952,123 @@ _exakit_vs_source_menu() {
         _evsm_acts="$_evsm_acts describe check refresh reauth repoint disconnect remove"
         printf '\n  %sWhat do you want to do?%s\n' "${UI_BOLD}" "${UI_RESET}"
         UI_PICK_HINT="Enter to choose"
-        ui_pick_menu "$_evsm_rows" || { rm -f "$_evsm_rows"; return 1; }
-        [ "${UI_PICK}" -gt 0 ] || { rm -f "$_evsm_rows"; return 1; }
+        if [ "$_evsm_scr" = 1 ] && [ -n "$_evsm_last" ]; then
+            # Back on the card, the cursor where it was: on the action used last.
+            _evsm_i=1
+            for _evsm_a in $_evsm_acts; do
+                [ "$_evsm_a" = "$_evsm_last" ] && { UI_PICK_START="$_evsm_i"; break; }
+                _evsm_i=$(( _evsm_i + 1 ))
+            done
+        fi
+        ui_pick_menu "$_evsm_rows" || { rm -f "$_evsm_rows"; [ "$_evsm_own" = 1 ] && ui_alt_screen_leave; return 1; }
+        [ "${UI_PICK}" -gt 0 ] || { rm -f "$_evsm_rows"; [ "$_evsm_own" = 1 ] && ui_alt_screen_leave; return 1; }
         # shellcheck disable=SC2086 — the action words, split on purpose
         set -- $_evsm_acts
         eval "_evsm_act=\${${UI_PICK}}"
-        printf '\n'
+        _evsm_last="$_evsm_act"
+        if [ "$_evsm_scr" = 1 ]; then
+            # The row's words, without the command in brackets or the fix's ✗.
+            _evsm_label="$(sed -n "${UI_PICK}p" "$_evsm_rows" | sed 's/  *([^)]*)$//; s/^✗ //')"
+            _exakit_vs_screen_title "$_evsm_label" "$_evsm_name"
+        else
+            printf '\n'
+        fi
+        _evsm_paged=0
         case "$_evsm_act" in
             repoint) _exakit_vs_repoint "$_evsm_name" "$_evsm_conn" "$_evsm_card" ;;
             reconnect) ( cmd_connect "$_evsm_conn" --name "$_evsm_name" ) ;;
+            describe)
+                if [ "$_evsm_scr" = 1 ]; then
+                    # A long list of tables scrolls: the output in the reader,
+                    # its title first; q or Enter there is back to the card.
+                    ( cmd_source describe "$_evsm_name" ) > "$_evsm_rows.out" 2>&1
+                    _exakit_vs_screen_page "$_evsm_rows.out" "$_evsm_label" "$_evsm_name" > "$_evsm_rows.page"
+                    if ui_pager "$_evsm_rows.page" "Enter: back to $_evsm_name"; then _evsm_paged=1
+                    else cat "$_evsm_rows.out"; fi
+                    rm -f "$_evsm_rows.out" "$_evsm_rows.page"
+                else
+                    ( cmd_source describe "$_evsm_name" )
+                fi ;;
             *) ( cmd_source "$_evsm_act" "$_evsm_name" ) ;;
         esac
-        if [ ! -f "$EXAKIT_HOME/sources/$_evsm_name/config.json" ]; then rm -f "$_evsm_rows"; return 0; fi
+        if [ ! -f "$EXAKIT_HOME/sources/$_evsm_name/config.json" ]; then
+            rm -f "$_evsm_rows"
+            if [ "$_evsm_scr" = 1 ]; then
+                # Gone: back to the list after its result, or - opened on its
+                # own - the person's screen back, with what happened said there.
+                if [ -n "$_evsm_back" ]; then _exakit_vs_screen_back "$_evsm_back"
+                elif [ "$_evsm_own" = 1 ]; then ui_alt_screen_leave; ok "$_evsm_name removed"; fi
+            fi
+            return 0
+        fi
+        [ "$_evsm_scr" = 1 ] && [ "$_evsm_paged" = 0 ] && _exakit_vs_screen_back "$_evsm_name"
     done
 }
 
 # _exakit_vs_source_picker — exakit source at a terminal: every source in a
 # box (name, connector, status, tables); Enter opens one (its card and menu),
-# q quits. Back from a source, the box again, as the sources are now.
+# q quits. Back from a source, the box again, as the sources are now. One
+# screen at a time (_exakit_vs_screen_ok): the box on a clean screen, and q on
+# a source's card is back here.
 _exakit_vs_source_picker() {
     _evsp_rows="$(mktemp "${TMPDIR:-/tmp}/exakit-vs.XXXXXX")" || { _exakit_vs_no_tmp; return 1; }
     _evsp_at=1
+    _evsp_scr=0; _evsp_own=0
+    if _exakit_vs_screen_ok; then
+        _evsp_scr=1
+        ui_alt_screen_enter && _evsp_own=1
+    fi
     while :; do
-        _evsp_out="$(mktemp "${TMPDIR:-/tmp}/exakit-vs.XXXXXX")" || { _exakit_vs_no_tmp; return 1; }
+        _evsp_out="$(mktemp "${TMPDIR:-/tmp}/exakit-vs.XXXXXX")" || {
+            [ "$_evsp_own" = 1 ] && ui_alt_screen_leave; rm -f "$_evsp_rows"; _exakit_vs_no_tmp; return 1; }
         exakit_vs_engine cards < /dev/null > "$_evsp_out" 2>>"${EXAKIT_LOG_FILE:-/dev/null}"
-        _exakit_vs_render "$_evsp_out"; rm -f "$_evsp_out"
+        if [ "$_evsp_scr" = 1 ]; then
+            ui_screen_clear
+            _exakit_vs_render "$_evsp_out" > "$_evsp_out.said" 2>&1
+            # No list: the person's screen back, and what the engine said on it.
+            [ -n "$EXAKIT_VS_RESULT" ] || [ "$_evsp_own" != 1 ] || ui_alt_screen_leave
+            cat "$_evsp_out.said"; rm -f "$_evsp_out.said"
+        else
+            _exakit_vs_render "$_evsp_out"
+        fi
+        rm -f "$_evsp_out"
         [ -n "$EXAKIT_VS_RESULT" ] || { rm -f "$_evsp_rows"; return 1; }
-        # The rows (the head first) to one file, the names in their order to another.
+        # The rows (the head first) to one file, the names in their order to
+        # another: the names whole, as the engine knows them, only the rows cut.
         printf '%s' "$EXAKIT_VS_RESULT" | run_python_any -c 'import json, sys
-rows = [[s["name"], s["connector_name"], ("\u2713 " if s["ready"] else "\u2717 ") + s["reason"],
-         "-" if s.get("tables") is None else str(s["tables"])] for s in json.load(sys.stdin)["sources"]]
-rows = [[c if len(c) <= 34 else c[:33] + "\u2026" for c in r] for r in rows]
+found = json.load(sys.stdin)["sources"]
+rows = [[s["name"], s["connector_name"], ("✓ " if s["ready"] else "✗ ") + s["reason"],
+         "-" if s.get("tables") is None else str(s["tables"])] for s in found]
+rows = [[c if len(c) <= 34 else c[:33] + "…" for c in r] for r in rows]
 head = ["NAME", "CONNECTOR", "STATUS", "TABLES"]
 width = [max([len(head[i])] + [len(r[i]) for r in rows]) for i in range(4)]
 line = lambda r: "  ".join([r[0].ljust(width[0]), r[1].ljust(width[1]), r[2].ljust(width[2]), r[3].rjust(width[3])])
 with open(sys.argv[1], "w", encoding="utf-8") as out, open(sys.argv[1] + ".names", "w") as names:
     print(line(head), file=out)
-    for r in rows:
+    for r, s in zip(rows, found):
         print(line(r), file=out)
-        print(r[0], file=names)' "$_evsp_rows.all" 2>/dev/null
+        print(s["name"], file=names)' "$_evsp_rows.all" 2>/dev/null
         _evsp_head="$(sed -n 1p "$_evsp_rows.all")"
         sed 1d "$_evsp_rows.all" > "$_evsp_rows"
         if [ ! -s "$_evsp_rows" ]; then
             rm -f "$_evsp_rows" "$_evsp_rows.all" "$_evsp_rows.all.names"
+            [ "$_evsp_own" = 1 ] && ui_alt_screen_leave
             info "No sources yet. Connect one: exakit connect"
             return 0
         fi
         printf '\n'
         UI_PICK_HINT="Enter to open"; UI_PICK_START="$_evsp_at"
-        ui_pick_menu "$_evsp_rows" "Sources" "$_evsp_head" || { rm -f "$_evsp_rows" "$_evsp_rows.all" "$_evsp_rows.all.names"; return 1; }
-        [ "${UI_PICK}" -gt 0 ] || { rm -f "$_evsp_rows" "$_evsp_rows.all" "$_evsp_rows.all.names"; return 0; }
+        ui_pick_menu "$_evsp_rows" "Sources" "$_evsp_head" || {
+            rm -f "$_evsp_rows" "$_evsp_rows.all" "$_evsp_rows.all.names"; [ "$_evsp_own" = 1 ] && ui_alt_screen_leave; return 1; }
+        [ "${UI_PICK}" -gt 0 ] || {
+            rm -f "$_evsp_rows" "$_evsp_rows.all" "$_evsp_rows.all.names"; [ "$_evsp_own" = 1 ] && ui_alt_screen_leave; return 0; }
         _evsp_at="${UI_PICK}"
         _evsp_name="$(sed -n "${UI_PICK}p" "$_evsp_rows.all.names")"
-        _exakit_vs_source_menu "$_evsp_name" && _evsp_at=1
+        if [ "$_evsp_scr" = 1 ]; then
+            _exakit_vs_source_menu "$_evsp_name" Sources && _evsp_at=1
+        else
+            _exakit_vs_source_menu "$_evsp_name" && _evsp_at=1
+        fi
     done
 }
 
