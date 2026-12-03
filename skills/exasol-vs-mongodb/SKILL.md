@@ -23,7 +23,7 @@ container. Tier GA.
 
 | Input | Required | Default | Where to find it |
 |---|---|---|---|
-| `uri` | yes | | Atlas > Database > Clusters > Connect > Drivers: the `mongodb+srv://` string (a `user:password@` in it is taken out: user and password); self-hosted `mongodb://host:27017/?...` |
+| `uri` | yes | | Atlas > Database > Clusters > Connect > Drivers: the `mongodb+srv://` string (a `user:password@` in it is taken out: with `--set uri=` or `--url` it gives the user and password, and the terminal form asks for both below the URI); self-hosted `mongodb://host:27017/?...` |
 | `database` | yes | | Atlas > Database > Browse Collections, or `listDatabases` below |
 | `collection` | yes | | the same view: the one collection to expose |
 | `user` | yes | | Atlas > Security > Database Access: the read-only user |

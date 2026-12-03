@@ -399,11 +399,15 @@ personal_heal_rootless_podman() {
     fi
 
     info "Running: sudo $_phr_fix"
+    # sudo asks on the terminal: the step's hold is lifted while it does.
+    command -v _ui_input_pause >/dev/null 2>&1 && _ui_input_pause
     # shellcheck disable=SC2086
     if ! sudo $_phr_fix; then
+        command -v _ui_input_resume >/dev/null 2>&1 && _ui_input_resume
         warn "That did not go through. Run it yourself and re-run the installer:  sudo $_phr_fix"
         return 0
     fi
+    command -v _ui_input_resume >/dev/null 2>&1 && _ui_input_resume
 
     # The ranges only take effect for Podman after it rebuilds its user
     # namespace, and a machine that has already run Podman keeps the old one.
@@ -598,7 +602,12 @@ personal_install_podman() {
         # command was what was not fine, because the reader sizing the request
         # was sizing the wrong thing.
         info "Your password, to install Podman as administrator (this grants sudo for the rest of its usual timeout):"
-        if ! sudo -v; then
+        # sudo asks on the terminal: the step's hold is lifted while it does.
+        command -v _ui_input_pause >/dev/null 2>&1 && _ui_input_pause
+        _pin_sudo_rc=0
+        sudo -v || _pin_sudo_rc=$?
+        command -v _ui_input_resume >/dev/null 2>&1 && _ui_input_resume
+        if [ "$_pin_sudo_rc" -ne 0 ]; then
             info "Not installed. To do it yourself:  ${_pin_sudo}$_pin_cmd"
             exakit_note_failure "The administrator password for the Podman install was not given"
             return 1
@@ -1130,11 +1139,39 @@ personal_update_behind_launcher() {
 # match: nothing is installed by it. personal_install_launcher installs it
 # as the kit's; the update of a user's own launcher (personal_update_user)
 # puts it in place of theirs.
+# _pld_ui <function> [args] — a spinner call that is a no-op where ui.sh or
+# common.sh is not loaded (the suites load this module on its own).
+_pld_ui() {
+    command -v "$1" >/dev/null 2>&1 || return 0
+    "$@"
+}
+# _pld_fetch <fetch|fetch_soft> <url> <dest> — the download with its size,
+# total and speed on the spinner line (exakit_fetch_live); the plain call where
+# common.sh is not loaded.
+_pld_fetch() {
+    if command -v exakit_fetch_live >/dev/null 2>&1; then exakit_fetch_live "$@"; else _pld_f="$1"; shift; "$_pld_f" "$@"; fi
+}
+# _pld_hash <file> — its SHA-256 under the spinner, which says
+# "verifying checksum"; the line is cleared before anything is said about it.
+_pld_hash() {
+    _pld_ui ui_spin_live_say "verifying checksum"
+    _pld_ui ui_spin_begin "$EXAKIT_ACTIVE_LABEL"
+    _pld_sum="$(sha256_of "$1")"
+    _pld_rc=$?
+    _pld_ui ui_spin_end
+    return "$_pld_rc"
+}
+
 personal_launcher_download() {
     # Re-assigned per phase rather than printed: fetch and run_logged read this
     # at their next ui_spin_begin, so the words change on the operation boundary
     # without a second animator and without restarting the one already running.
     EXAKIT_ACTIVE_LABEL="Downloading Exasol launcher v${EXAKIT_PERSONAL_VERSION}"
+    # Every spinner of this download says these words, then the phase: "· 96 /
+    # 227 MB · 11.2 MB/s" while it arrives, "· verifying checksum", "·
+    # extracting" (ui_spin_live_begin). Each spinner clears its line when it
+    # ends, so none of it stays on screen.
+    _pld_ui ui_spin_live_begin "$EXAKIT_ACTIVE_LABEL"
     _pil_source="github"
     _pil_s3="$(personal_s3_source 2>/dev/null || true)"
     if [ "${EXAKIT_PERSONAL_S3:-1}" = "0" ]; then
@@ -1143,8 +1180,9 @@ personal_launcher_download() {
         _pil_s3_url="${_pil_s3%%$'\n'*}"
         _pil_s3_hash="${_pil_s3#*$'\n'}"
         info "Downloading Exasol launcher v${EXAKIT_PERSONAL_VERSION} from Exasol S3"
-        if fetch_soft "$_pil_s3_url" "$_tmp/exasol"; then
-            _pil_actual="$(sha256_of "$_tmp/exasol")"
+        if _pld_fetch fetch_soft "$_pil_s3_url" "$_tmp/exasol"; then
+            _pld_hash "$_tmp/exasol"
+            _pil_actual="$_pld_sum"
             if [ "$_pil_actual" = "$_pil_s3_hash" ]; then
                 _pil_source="s3"
                 ok "S3 launcher SHA-256 verified"
@@ -1154,6 +1192,7 @@ personal_launcher_download() {
                 # sits beside the archive it vouches for - the weaker check, picked
                 # exactly when the stronger one said something is wrong. Nothing
                 # is installed; the person decides.
+                _pld_ui ui_spin_live_end
                 _exakit_log_file "ERROR S3 launcher SHA-256 expected $_pil_s3_hash, got $_pil_actual"
                 rm -f "$_tmp/exasol"
                 error "The Exasol launcher from Exasol's server does not match the checksum this kit pins for v${EXAKIT_PERSONAL_VERSION}, so it was not installed."
@@ -1163,6 +1202,7 @@ personal_launcher_download() {
             fi
         else
             warn "Could not download the launcher from Exasol's server; getting the same version from the verified GitHub release instead."
+            _pld_ui ui_spin_live_say ""
         fi
     else
         info "Launcher v${EXAKIT_PERSONAL_VERSION} is not the version versions.json pins for Exasol's server; using the verified GitHub release"
@@ -1173,19 +1213,25 @@ personal_launcher_download() {
         _asset="$(personal_asset_name)"
         _base="$(personal_release_url)"
         info "Downloading Exasol launcher v${EXAKIT_PERSONAL_VERSION} ($_asset)"
-        fetch "$_base/$_asset" "$_tmp/$_asset"
+        _pld_fetch fetch "$_base/$_asset" "$_tmp/$_asset"
+        # The checksums file is part of the check: its few bytes arrive under
+        # "verifying checksum".
+        _pld_ui ui_spin_live_say "verifying checksum"
         fetch "$_base/exasol-personal_${EXAKIT_PERSONAL_VERSION}_checksums.txt" "$_tmp/checksums.txt"
-        verify_sha256_from_file "$_tmp/$_asset" "$_tmp/checksums.txt"
+        _pld_hash "$_tmp/$_asset"
+        verify_sha256_from_file "$_tmp/$_asset" "$_tmp/checksums.txt" "$_pld_sum"
         # Into a folder of its own: the search below must never be able to
         # pick a discarded S3 candidate. Twin of the release folder in
         # Install-PersonalLauncher.
         mkdir -p "$_tmp/release"
-        run_logged tar -xzf "$_tmp/$_asset" -C "$_tmp/release" || die "Could not extract $_asset"
+        _pld_ui ui_spin_live_say "extracting"
+        run_logged tar -xzf "$_tmp/$_asset" -C "$_tmp/release" || { _pld_ui ui_spin_live_end; die "Could not extract $_asset"; }
         _binary="$(find "$_tmp/release" -name exasol -type f | head -1)"
-        [ -n "$_binary" ] || die "The release archive did not contain an 'exasol' binary"
+        [ -n "$_binary" ] || { _pld_ui ui_spin_live_end; die "The release archive did not contain an 'exasol' binary"; }
     else
         _binary="$_tmp/exasol"
     fi
+    _pld_ui ui_spin_live_end
 }
 
 # personal_retire_bin_launcher <old path> <old sha256> — a 0.3.0 kit's own
@@ -4060,6 +4106,8 @@ $_pra_val$_pra_t"*) printf '%s\n' "$_pra_val"; return 0 ;;
     } >&2
     _pra_tries=0
     while :; do
+        # Keys typed before the question are dropped; the answer shows as typed.
+        command -v _ui_input_pause >/dev/null 2>&1 && _ui_input_pause
         printf '    %s ' "Choose 1-$_pra_last [1]:" >&2
         _pra_answer=""
         if [ "$_pra_tty" = "/dev/tty" ]; then
@@ -4067,6 +4115,7 @@ $_pra_val$_pra_t"*) printf '%s\n' "$_pra_val"; return 0 ;;
         else
             read -r _pra_answer || _pra_answer=""
         fi
+        command -v _ui_input_resume >/dev/null 2>&1 && _ui_input_resume
         _pra_answer="$(printf '%s' "$_pra_answer" | tr -d '[:space:]')"
         [ -n "$_pra_answer" ] || _pra_answer=1
         # AS A NUMBER: 01 is 1 and 02 is 2. Kept as typed, a leading zero made
@@ -4945,12 +4994,14 @@ personal_deploy_local() {
     # --auto-approve: 2.3 fails a non-interactive host preparation rather than
     # proceeding without approval, and this pipeline is the definition of one.
     # Omitted on launchers that do not take it — see personal_auto_approve_flag.
+    # Standard input closed: its output is the pipeline's, so a question it
+    # asked could never be seen, nor answered under the step's hold.
     _pdl_fresh=0
     personal_deployment_exists || _pdl_fresh=1
     # shellcheck disable=SC2046
     "$(personal_cli)" install local $(personal_auto_approve_flag install) \
         $(personal_engine_flag "$EXAKIT_PERSONAL_ENGINE") $(personal_ports_flag) \
-        --deployment-dir "$EXAKIT_PERSONAL_DEPLOY_DIR" 2>&1 | \
+        --deployment-dir "$EXAKIT_PERSONAL_DEPLOY_DIR" 2>&1 < /dev/null | \
         _personal_deploy_collect "$_deploy_state" "$_deploy_tail" "$_deploy_notice"
     _deploy_rc=${PIPESTATUS[0]}
     if [ "$_pdl_fresh" = 1 ] && personal_deployment_exists; then

@@ -101,7 +101,12 @@ if (-not (Get-Command Start-ExakitSpinner -ErrorAction SilentlyContinue)) {
     $script:UiTee = "|-"; $script:UiCorner = '`-'; $script:UiMidDot = "-"; $script:UiEllipsis = "..."
     function Start-ExakitSpinner([string]$Label) { }
     function Stop-ExakitSpinner { }
+    function Start-ExakitSpinnerLive([string]$Base) { }
+    function Set-ExakitSpinnerLiveSay([string]$Say) { }
+    function Set-ExakitSpinnerLiveWatch([string]$Path) { }
+    function Stop-ExakitSpinnerLive { }
     function Restore-ExakitCursor { }
+    function Clear-ExakitKeyBuffer { }
     # The live table, stubbed the way the rest of this block is stubbed: nothing
     # draws, Start-ExakitTable answers "not animating" so every caller narrates in
     # plain lines instead, and the menu keeps whatever was pre-selected. Without
@@ -755,21 +760,99 @@ function Get-ExakitPipProbeWord {
     } catch { return "" } finally { $ErrorActionPreference = $previous }
 }
 
-# Get-ExakitForeignOwner <id> <advertised> - for a component the kit did not
-# install, the tool that owns it: Kind (empty: no owner the kit can name for
-# sure), Owner (its name on the screen), Command (as shown, and as the user can
-# run it), Bin, Args (what is run) and Why (a pyexasol the kit must not touch).
-# Read-only questions only, never an update. uv and pyexasol only.
+# Get-ExakitExapumpMinVersion - the oldest exapump the kit will run, from this
+# kit copy's versions.json (components.exapump.min_version), else the
+# constant. Twin of exakit_exapump_min_version in common.sh.
+function Get-ExakitExapumpMinVersion {
+    $value = "" + (Get-ExakitVersionsPin -Path "components.exapump.min_version")
+    if ($value -and $value -match '^[0-9.]+$') { return $value }
+    return $script:ExapumpMinVersionFallback
+}
+
+# Test-ExakitFolderWritable <folder> - can this user create a file in it? Asked
+# by creating one and removing it again: the ACL is the only real answer.
+function Test-ExakitFolderWritable {
+    param([string]$Folder)
+    if (-not $Folder -or -not (Test-Path -LiteralPath $Folder -PathType Container)) { return $false }
+    $probe = Join-Path $Folder (".exakit-write-" + [guid]::NewGuid().ToString("N"))
+    try {
+        [System.IO.File]::WriteAllText($probe, "")
+        Remove-Item -Force -LiteralPath $probe -ErrorAction SilentlyContinue
+        return $true
+    } catch { return $false }
+}
+
+# Get-ExakitForeignOwner <id> <advertised> [binary] - for a component the kit
+# did not install, the tool that owns it: Kind (empty: no owner the kit can
+# name for sure), Owner (its name on the screen), Command (as shown, and as the
+# user can run it), Bin, Args (what is run) and Why (one the kit must not
+# touch, with Command when there is one the user can run instead). Read-only
+# questions only, never an update. uv, pyexasol and exapump only.
 #   uv        winget    it is in (or links into) winget's astral-sh.uv package
 #             scoop     it is scoop's apps\uv, or its shim beside one
 #             pipx      it is in pipx's own venvs\uv
 #             installer the uv installer's receipt names its folder
 #   pyexasol  pip of the Python it was found in, only in a venv, the user
 #             site or a site the user can write to, never a PEP 668 one
+#   exapump   scoop     it is scoop's apps\exapump, or its shim beside one
+#             cargo     it is in %CARGO_HOME%\bin (else ~\.cargo\bin).
+#                       exapump is not on crates.io, so cargo builds the
+#                       release tag from its repository
+#             replace   a plain file of the user's in a folder they can write
+#                       to: the kit's verified download replaces it there
+#             readonly  a folder only an administrator can write to: kept,
+#                       with the command to run as administrator (Why)
+#             (exapump publishes no winget package, so winget is not asked)
+# [binary] is the exapump to judge (the installer's), else the recorded one.
 # Twin of exakit_foreign_owner in common.sh (Homebrew is not on Windows).
 function Get-ExakitForeignOwner {
-    param([string]$Id, [string]$Advertised)
+    param([string]$Id, [string]$Advertised, [string]$Binary = "")
     $found = @{ Kind = ""; Owner = ""; Command = ""; Bin = ""; Args = @(); Why = "" }
+    if ($Id -eq "exapump") {
+        $exe = $Binary
+        if (-not $exe) {
+            $exe = "" + (Get-ExakitManifestValue "components.exapump.path")
+            if (-not $exe -or -not (Test-Path -LiteralPath $exe)) {
+                $cmd = Get-Command exapump -ErrorAction SilentlyContinue
+                if ($cmd) { $exe = $cmd.Source } else { $exe = "" }
+            }
+        }
+        if (-not $exe -or -not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $found }
+        $found.Bin = $exe
+        $real = Resolve-ExakitLinkTarget $exe
+        if (Get-Command scoop -ErrorAction SilentlyContinue) {
+            $scoopRoot = $env:SCOOP
+            if (-not $scoopRoot) { $scoopRoot = Join-Path (Get-ExakitProfileHome) "scoop" }
+            $app = Join-Path $scoopRoot "apps\exapump"
+            $shim = Join-Path $scoopRoot "shims\exapump.exe"
+            if ((Test-ExakitPathUnder $real $app) -or ($exe -eq $shim -and (Test-Path -LiteralPath $app))) {
+                $found.Kind = "scoop"; $found.Owner = "scoop"
+                $found.Command = "scoop update exapump"
+                return $found
+            }
+        }
+        $cargoHome = $env:CARGO_HOME
+        if (-not $cargoHome) { $cargoHome = Join-Path (Get-ExakitProfileHome) ".cargo" }
+        $cargoBin = Join-Path $cargoHome "bin"
+        if ((Test-ExakitPathUnder $exe $cargoBin) -or (Test-ExakitPathUnder $real $cargoBin)) {
+            $found.Command = "cargo install --git https://github.com/$($script:ExapumpRepo) --tag v$Advertised --locked --force exapump"
+            if (Get-Command cargo -ErrorAction SilentlyContinue) { $found.Kind = "cargo"; $found.Owner = "cargo" }
+            else { $found.Why = "nocargo" }
+            return $found
+        }
+        # Only a plain file is replaced: a link points into something that
+        # manages its own versions.
+        $item = Get-Item -LiteralPath $exe -Force -ErrorAction SilentlyContinue
+        if ($null -eq $item -or $item.LinkType) { return $found }
+        if ((Test-ExakitFolderWritable (Split-Path -Parent $exe)) -and (Get-Command Update-ExapumpInPlace -ErrorAction SilentlyContinue)) {
+            $found.Kind = "replace"; $found.Owner = "the kit's verified download"
+            $found.Command = "exakit update exapump"
+            return $found
+        }
+        $found.Why = "readonly"
+        $found.Command = "exakit update exapump"
+        return $found
+    }
     if ($Id -eq "uv") {
         $uv = (Get-ExakitUvReport).Path
         if (-not $uv -or -not (Test-Path -LiteralPath $uv)) { return $found }
@@ -846,14 +929,17 @@ function Get-ExakitForeignOwner {
 
 # Update-ExakitForeignComponent <id> <installed> <advertised> - the `exakit
 # update` arm for a component the kit did not install: behind the advertised
-# version, uv and pyexasol are updated THROUGH THE TOOL THAT OWNS THEM, never by
-# writing their files. No owner the kit can name, or an owner update that did
-# not work, keeps it with one line saying what to run: a warning, never a failed
-# update. Equal or newer is left alone. Everything else keeps the line it always
-# had. Returns the row's outcome. Twin of exakit_update_foreign in common.sh.
+# version, uv, pyexasol and exapump are updated THROUGH THE TOOL THAT OWNS
+# THEM. The one file the kit writes itself is a user's plain exapump in a
+# folder they can write to, replaced where it is by the kit's verified
+# download (still theirs, at the same path). No owner the kit can name, or an
+# owner update that did not work, keeps it with one line saying what to run: a
+# warning, never a failed update. Equal or newer is left alone. Everything else
+# keeps the line it always had. Returns the row's outcome. Twin of
+# exakit_update_foreign in common.sh.
 function Update-ExakitForeignComponent {
     param([string]$Id, [string]$Installed, [string]$Advertised)
-    $known = ($Id -eq "uv" -or $Id -eq "pyexasol")
+    $known = ($Id -eq "uv" -or $Id -eq "pyexasol" -or $Id -eq "exapump")
     if ($known -and $Advertised -and (Test-ExakitVersionSame $Installed $Advertised)) {
         Add-ExakitUpdateNote -Component $Id -Outcome "current" -From $Installed -To $Advertised
         return "current"
@@ -874,6 +960,12 @@ function Update-ExakitForeignComponent {
         if ($owner.Why -eq "managed") {
             Info "Leaving pyexasol $Installed as it is. Its Python ($(Get-ExakitTilde $owner.Bin)) is managed by the operating system or a package manager (PEP 668), so the kit does not install into it. Update it with that package manager."
             $hint = "kept as it is: its Python is externally managed (PEP 668), so the kit does not install into it. Update it with the package manager that manages that Python"
+        } elseif ($owner.Why -eq "readonly") {
+            Info "Leaving exapump $Installed as it is. Only an administrator can change $(Get-ExakitTilde (Split-Path -Parent $owner.Bin)), so update it from a PowerShell window opened as administrator with: $($owner.Command)"
+            $hint = "kept as it is: only an administrator can change the folder it is in. Run the remedy yourself"
+        } elseif ($owner.Why -eq "nocargo") {
+            Info "Leaving exapump $Installed as it is. It was installed with cargo, which is not on your PATH, so update it yourself with: $($owner.Command)"
+            $hint = "kept as it is: it was installed with cargo, which could not be found. Run the remedy yourself"
         } elseif (-not $owner.Why) {
             Info "Leaving $Id $Installed as it is. The kit did not install it and could not tell which tool did, so update it with the tool you installed it with."
             $hint = "kept as it is: installed outside the kit, and the tool that installed it could not be found. Update it with that tool"
@@ -883,33 +975,33 @@ function Update-ExakitForeignComponent {
             Info "Leaving pyexasol $Installed as it is. The kit cannot update it safely in $where, so update it the way you installed it."
             $hint = "kept as it is: the kit cannot update it safely in that Python environment. Update it the way you installed it"
         }
-        Add-ExakitUpdateNote -Component $Id -Outcome "skipped" -From $Installed -To $Advertised -Hint $hint
+        $remedy = ""
+        if ($owner.Why -eq "readonly" -or $owner.Why -eq "nocargo") { $remedy = $owner.Command }
+        Add-ExakitUpdateNote -Component $Id -Outcome "skipped" -From $Installed -To $Advertised -Remedy $remedy -Hint $hint
         return "skipped"
     }
-    Info "$Id was installed with $($owner.Owner). Updating it with: $($owner.Command)"
+    if ($owner.Kind -eq "replace") {
+        Info "exapump in $(Get-ExakitTilde (Split-Path -Parent $owner.Bin)) was not installed by the kit. Updating it where it is with the kit's verified download of exapump $Advertised."
+        $how = "updated where it is with the kit's verified download: $(Get-ExakitTilde $owner.Bin)"
+    } else {
+        Info "$Id was installed with $($owner.Owner). Updating it with: $($owner.Command)"
+        $how = "updated through its owner, $($owner.Owner): $($owner.Command)"
+    }
     $previousLabel = $script:ExakitActiveLabel
     $script:ExakitActiveLabel = "Updating $Id with $($owner.Owner)"
     $global:LASTEXITCODE = 0
     $code = 1
-    # Each owner's arguments as literals: a "-m" splatted from an array would
-    # be read as a parameter name. Twin of _exakit_foreign_run.
     try {
-        switch ($owner.Kind) {
-            "winget" { $code = @(Invoke-ExakitLogged "winget" "upgrade" "--id" "astral-sh.uv" "--exact" "--silent" "--accept-source-agreements" "--accept-package-agreements")[-1] }
-            "scoop" { $code = @(Invoke-ExakitLogged "scoop" "update" "uv")[-1] }
-            "pipx" { $code = @(Invoke-ExakitLogged "pipx" "upgrade" "uv")[-1] }
-            "self" { $code = @(Invoke-ExakitLogged $owner.Bin "self" "update" $Advertised)[-1] }
-            "pip" { $code = @(Invoke-ExakitLogged $owner.Bin "-m" "pip" "install" "--upgrade" "pyexasol")[-1] }
-            "pip-user" { $code = @(Invoke-ExakitLogged $owner.Bin "-m" "pip" "install" "--user" "--upgrade" "pyexasol")[-1] }
-        }
+        $code = Invoke-ExakitForeignRun -Id $Id -Owner $owner -Advertised $Advertised
     } catch { $code = 1 }
     $script:ExakitActiveLabel = $previousLabel
     if ("$code" -eq "0") {
         $now = Get-ExakitComponentCurrent $Id
         if ($now -and (Test-ExakitVersionNewer -Latest $now -Current $Installed)) {
+            # The record follows the binary. Its path and owner stay the user's.
+            if ($Id -eq "exapump") { Set-ExakitManifestValue "components.exapump.version" $now }
             Ok "$Id updated to $now ($($owner.Owner))"
-            Add-ExakitUpdateNote -Component $Id -Outcome "updated" -From $Installed -To $now `
-                -Hint "updated through its owner, $($owner.Owner): $($owner.Command)"
+            Add-ExakitUpdateNote -Component $Id -Outcome "updated" -From $Installed -To $now -Hint $how
             return "updated"
         }
         Warn2 "$Id is still at $Installed after updating it with $($owner.Owner). There is no newer release there yet, so it stays as it is."
@@ -921,6 +1013,29 @@ function Update-ExakitForeignComponent {
     Add-ExakitUpdateNote -Component $Id -Outcome "skipped" -From $Installed -To $Advertised -Remedy $owner.Command `
         -Hint "kept as it is: updating it with $($owner.Owner) did not work. Run the remedy yourself"
     return "skipped"
+}
+
+# Invoke-ExakitForeignRun <id> <owner> <advertised> - run the owner's update
+# Get-ExakitForeignOwner chose, its output in the log; 0 when it worked. Twin
+# of _exakit_foreign_run in common.sh. Each owner's arguments as literals: a
+# "-m" splatted from an array would be read as a parameter name.
+function Invoke-ExakitForeignRun {
+    param([string]$Id, $Owner, [string]$Advertised)
+    $owner = $Owner
+    $code = 1
+    try {
+        switch ($owner.Kind) {
+            "winget" { $code = @(Invoke-ExakitLogged "winget" "upgrade" "--id" "astral-sh.uv" "--exact" "--silent" "--accept-source-agreements" "--accept-package-agreements")[-1] }
+            "scoop" { $code = @(Invoke-ExakitLogged "scoop" "update" $Id)[-1] }
+            "cargo" { $code = @(Invoke-ExakitLogged "cargo" "install" "--git" "https://github.com/$($script:ExapumpRepo)" "--tag" "v$Advertised" "--locked" "--force" "exapump")[-1] }
+            "replace" { if (Update-ExapumpInPlace -Path $owner.Bin -Version $Advertised) { $code = 0 } }
+            "pipx" { $code = @(Invoke-ExakitLogged "pipx" "upgrade" "uv")[-1] }
+            "self" { $code = @(Invoke-ExakitLogged $owner.Bin "self" "update" $Advertised)[-1] }
+            "pip" { $code = @(Invoke-ExakitLogged $owner.Bin "-m" "pip" "install" "--upgrade" "pyexasol")[-1] }
+            "pip-user" { $code = @(Invoke-ExakitLogged $owner.Bin "-m" "pip" "install" "--user" "--upgrade" "pyexasol")[-1] }
+        }
+    } catch { $code = 1 }
+    return $code
 }
 
 # Where the reason an install died is left for the NEXT process to find. Twin of
@@ -964,7 +1079,12 @@ $script:McpReadonlySchemas = if ($env:EXAKIT_MCP_READONLY_SCHEMAS) { $env:EXAKIT
 #                      (GitHub releases, PyPI).
 # anything else      - install the *Fallback versions below, no network at all.
 $script:VersionPolicy = if ($env:EXAKIT_VERSION_POLICY) { $env:EXAKIT_VERSION_POLICY } else { "manifest" }
-$script:ExapumpVersionFallback = if ($env:EXAKIT_EXAPUMP_VERSION_FALLBACK) { $env:EXAKIT_EXAPUMP_VERSION_FALLBACK } else { "0.14.1" }
+$script:ExapumpVersionFallback = if ($env:EXAKIT_EXAPUMP_VERSION_FALLBACK) { $env:EXAKIT_EXAPUMP_VERSION_FALLBACK } else { "0.14.2" }
+# The oldest exapump the kit will run (components.exapump.min_version): older
+# ones count a `?` inside a string or a comment as a placeholder, and the
+# preprocessor framework's release.sql has both. Twin of
+# EXAKIT_EXAPUMP_MIN_VERSION_FALLBACK in common.sh.
+$script:ExapumpMinVersionFallback = if ($env:EXAKIT_EXAPUMP_MIN_VERSION_FALLBACK) { $env:EXAKIT_EXAPUMP_MIN_VERSION_FALLBACK } else { "0.9.2" }
 $script:McpVersionFallback = if ($env:EXAKIT_MCP_VERSION_FALLBACK) { $env:EXAKIT_MCP_VERSION_FALLBACK } else { "2.4.0" }
 # uv is the Python tool runner: uvx runs the bridge Claude Desktop reaches the
 # MCP server through (`uvx mcp-proxy`), and uv runs the kit's managed Python
@@ -973,7 +1093,7 @@ $script:McpVersionFallback = if ($env:EXAKIT_MCP_VERSION_FALLBACK) { $env:EXAKIT
 # The MIN version is the oldest uv the kit will RUN at all: below it uv's
 # bundled CA store trusts an emSign root whose intermediate CA keys are
 # compromised (GHSA-hq85-5cpj-mr62). Twins of EXAKIT_UV_*_FALLBACK in common.sh.
-$script:UvVersionFallback = if ($env:EXAKIT_UV_VERSION_FALLBACK) { $env:EXAKIT_UV_VERSION_FALLBACK } else { "0.13.9" }
+$script:UvVersionFallback = if ($env:EXAKIT_UV_VERSION_FALLBACK) { $env:EXAKIT_UV_VERSION_FALLBACK } else { "0.13.12" }
 $script:UvMinVersionFallback = if ($env:EXAKIT_UV_MIN_VERSION_FALLBACK) { $env:EXAKIT_UV_MIN_VERSION_FALLBACK } else { "0.13.4" }
 $script:UvRepo = "astral-sh/uv"
 $script:UvVetted = $null
@@ -1255,10 +1375,12 @@ function Start-ExakitStepGroup([string]$Title, [int]$Items = 0) {
 }
 function Stop-ExakitStepGroup { $script:ExakitStepGroup = $false; $script:ExakitItemTotal = 0; $script:ExakitItemDone = 0 }
 
-# Write-ExakitItemLine <mark> <title> [time] [detail] - an item's two lines. The
-# title is padded so the times line up; the detail is dim, one level further in.
-function Write-ExakitItemLine([string]$Mark, [string]$Title, [string]$Time = "", [string]$Detail = "") {
-    if ($Time) { Write-Host ("    {0} {1} {2}({3}){4}" -f $Mark, $Title.PadRight(38), $script:UiDim, $Time, $script:UiReset) }
+# Write-ExakitItemLine <mark> <title> [time] [detail] [width] - an item's two
+# lines. The title is padded to <width> (38 unless given) so the times line up;
+# the detail is dim, one level further in.
+function Write-ExakitItemLine([string]$Mark, [string]$Title, [string]$Time = "", [string]$Detail = "", [int]$Width = 0) {
+    if ($Width -le 0) { $Width = 38 }
+    if ($Time) { Write-Host ("    {0} {1} {2}({3}){4}" -f $Mark, $Title.PadRight($Width), $script:UiDim, $Time, $script:UiReset) }
     else { Write-Host ("    {0} {1}" -f $Mark, $Title) }
     if ($Detail) { Write-Host ("        {0}{1}{2}" -f $script:UiDim, $Detail, $script:UiReset) }
 }
@@ -1295,16 +1417,19 @@ function Complete-ExakitStepItem {
     $script:UiSpinIndent = "  "
     $script:UiSpinPrefix = ""
     # Drawn as a bar: the item leaves its name and time only (no versions, no
-    # detail line) - the bar already said what it was doing while it did it.
+    # detail line) - the bar already said what it was doing while it did it -
+    # with the time in the bar's time column, when a bar was drawn.
+    $width = 0
     if ($script:ExakitItemTotal -gt 0) {
         $script:ExakitItemDone++
         $Title = $script:ExakitItemTitle
         $Detail = ""
+        if (Get-Command Get-ExakitStepBarTickWidth -ErrorAction SilentlyContinue) { $width = Get-ExakitStepBarTickWidth }
     }
     if ($Ok) {
-        Write-ExakitItemLine ($script:UiOk + $script:UiTick + $script:UiReset) $Title "${el}s" $Detail
+        Write-ExakitItemLine ($script:UiOk + $script:UiTick + $script:UiReset) $Title "${el}s" $Detail $width
     } else {
-        Write-ExakitItemLine ($script:UiErr + $script:UiCross + $script:UiReset) $Title "${el}s"
+        Write-ExakitItemLine ($script:UiErr + $script:UiCross + $script:UiReset) $Title "${el}s" "" $width
         if ($null -ne $held) {
             foreach ($h in $held) {
                 if ("$h".StartsWith("OK ")) { Write-Host ("        {0}{1}{2} {3}" -f $script:UiOk, $script:UiTick, $script:UiReset, "$h".Substring(3)) }
@@ -1364,7 +1489,7 @@ function Warn2([string]$Msg) {
     # some callers load this file without ui.ps1.
     $spinHeld = ($null -ne $script:UiSpinFlag) -and (Get-Command Suspend-ExakitSpinner -ErrorAction SilentlyContinue)
     if ($spinHeld) { Suspend-ExakitSpinner }
-    if ($script:UiBarActive) { try { [Console]::Write("`r$($script:UiEsc)[K") } catch { } }
+    if ($script:UiBarActive) { try { [Console]::Write("`r$($script:UiEsc)[J") } catch { } }
     if ($script:UiFancy) { Write-Host ("      {0}!{1} {2}" -f $script:UiWarn, $script:UiReset, $Msg) }
     else { Write-Host "      ! $Msg" -ForegroundColor Yellow }
     if ($spinHeld) { Resume-ExakitSpinner }
@@ -1399,7 +1524,7 @@ function Write-ExakitError([string]$Msg) {
         return
     }
     Suspend-ExakitSpinner
-    if ($script:UiBarActive) { try { [Console]::Write("`r$($script:UiEsc)[K") } catch { } }
+    if ($script:UiBarActive) { try { [Console]::Write("`r$($script:UiEsc)[J") } catch { } }
     if ($script:UiFancy) {
         Write-Host ("      {0}{1}{2} {3}" -f $script:UiErr, $script:UiCross, $script:UiReset, $Msg)
     } else {
@@ -1724,6 +1849,8 @@ function Read-ExakitCheckboxMenu {
     $note = ""
     if ($script:UiFancy) { $dot = $script:UiBullet } else { $dot = "*" }
     if (-not $dot) { $dot = "*" }
+    # Only keys pressed once the menu is up answer it (Clear-ExakitKeyBuffer).
+    Clear-ExakitKeyBuffer
     if (Get-Command Enable-ExakitMenuMouse -ErrorAction SilentlyContinue) { Enable-ExakitMenuMouse }
     try {
     while ($true) {
@@ -2298,6 +2425,8 @@ function Confirm-ExakitPrompt {
     } else {
         Write-Host "    ? $Question $hint " -ForegroundColor Cyan -NoNewline
     }
+    # Keys typed before the question are dropped (Clear-ExakitKeyBuffer).
+    Clear-ExakitKeyBuffer
     $answer = Read-Host
     if ([string]::IsNullOrWhiteSpace($answer)) { return $DefaultYes }
     return $answer -match '^(y|yes)$'
@@ -2344,6 +2473,8 @@ function Read-ExakitPrompt {
     } else {
         Write-Host "    ? $Question " -ForegroundColor Cyan -NoNewline
     }
+    # Keys typed before the question are dropped (Clear-ExakitKeyBuffer).
+    Clear-ExakitKeyBuffer
     $answer = Read-Host
     if ([string]::IsNullOrWhiteSpace($answer)) { return $Default }
     return $answer
@@ -2498,14 +2629,14 @@ function Get-ExakitUvPinnedVersion {
 function Get-ExakitUvPinnedSha256 {
     param([Parameter(Mandatory)][string]$Key)
     switch ($Key) {
-        "uv-0.13.9-windows-x86_64" { return "edd61f7f5728a56cc62455386661860bdfc7bab65872f39b0c25bdcc1d8e1beb" }
+        "uv-0.13.12-windows-x86_64" { return "12c4aa5774d2924cbc8b9b7a6b351951f9dfc5d7f11995742ed558434114bd1d" }
         default { return $null }
     }
 }
 
 # Get-ExakitUvBinarySha256 uv-<version>-<platform> - the SHA-256 of the uv
 # binary inside each release archive a kit pinned and verified (0.13.6 in kit
-# 0.2.3, 0.13.7 in 0.2.4 and 0.2.5, 0.13.8 in 0.3.0, 0.13.9 since): how a uv
+# 0.2.3, 0.13.7 in 0.2.4 and 0.2.5, 0.13.8 in 0.3.0, 0.13.9 in 0.3.1, 0.13.12 since): how a uv
 # the kit put in the bin folder is told apart from one the user put there when
 # no ownership receipt says so. Kits 0.2.3 to 0.2.5 wrote none, and a full
 # uninstall keeps uv but removes the manifest that held its receipt, so THE
@@ -2535,6 +2666,11 @@ function Get-ExakitUvBinarySha256 {
         "uv-0.13.9-macos-aarch64"  { "0e17c316d23b33b4e840669f516f5cb7f5c1faa816ebd3824052ab50082ecefb" }
         "uv-0.13.9-macos-x86_64"   { "9d275208c058354f9b300ea46a499c7a29de3249ae839503cadff2c01c159d69" }
         "uv-0.13.9-windows-x86_64" { "7e6349bc24cfc7249f892c41298e4371826a19008c3cbcfe13eacd08ac398470" }
+        "uv-0.13.12-linux-aarch64" { "cb19f3e2195c0208d90e51283c1eb325bf7e0559f03957fa048b8ad795b82186" }
+        "uv-0.13.12-linux-x86_64"  { "c08c4ed6732dbf98df97084193c0bf37e377ffac7ea84be32e6ffd00e04c4b33" }
+        "uv-0.13.12-macos-aarch64" { "fb57fbc82951dbe55d3d2733ec4632fc3ce7988a546cc82b998841d56fb6c2ce" }
+        "uv-0.13.12-macos-x86_64"  { "bba1831de4be067c5ff526e2273f1a754f789960291759d081eddd215e5a0e73" }
+        "uv-0.13.12-windows-x86_64" { "e7dda63e9ff3a853ccc9fab500cd76ee5d1d9b33565ffc51f0d29561c23e3be3" }
         default { return $null }
     }
 }
@@ -6515,6 +6651,50 @@ function Get-ExakitFile {
     if ($Soft) { return $true }
 }
 
+# Get-ExakitFileLive -Url <u> -Dest <file> [-Soft] - Get-ExakitFile, unchanged
+# (its retries, proxy, TLS, budget, answer and failure words are its own), under
+# a spinner that, inside a live label (Start-ExakitSpinnerLive), shows the
+# download's size, total and speed while it runs. The size is the file being
+# written; the total is the Content-Length a HEAD of the same URL answers,
+# asked asynchronously so it never holds the download up, and dropped when the
+# download ends. Outside a live label, or with no console that animates, it is
+# the plain call under the plain spinner. Twin of exakit_fetch_live in
+# common.sh.
+function Get-ExakitFileLive {
+    param([Parameter(Mandatory)][string]$Url, [Parameter(Mandatory)][string]$Dest, [switch]$Soft)
+    $live = $script:UiSpinLive
+    $head = $null
+    if ($null -ne $live -and $script:UiFancy) {
+        Set-ExakitSpinnerLiveWatch $Dest
+        if ($Url -match '^https?://') {
+            try {
+                try {
+                    [System.Net.ServicePointManager]::SecurityProtocol =
+                        [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+                } catch { }
+                $head = [System.Net.WebRequest]::Create($Url)
+                $head.Method = "HEAD"
+                $head.Timeout = 10000
+                $head.Proxy = [System.Net.WebRequest]::DefaultWebProxy
+                if ($head.Proxy) { $head.Proxy.Credentials = [System.Net.CredentialCache]::DefaultCredentials }
+                $live.HeadReq = $head
+                $live.HeadAr = $head.BeginGetResponse($null, $null)
+            } catch {
+                $live.HeadReq = $null; $live.HeadAr = $null; $head = $null
+            }
+        }
+    }
+    Start-ExakitSpinner $script:ExakitActiveLabel
+    try {
+        if ($Soft) { return (Get-ExakitFile -Url $Url -Dest $Dest -Soft) }
+        Get-ExakitFile -Url $Url -Dest $Dest
+    } finally {
+        Stop-ExakitSpinner
+        if ($null -ne $live) { $live.Watch = ""; $live.HeadAr = $null; $live.HeadReq = $null }
+        if ($null -ne $head) { try { $head.Abort() } catch { } }
+    }
+}
+
 # Get-ExakitSha256 - the digest of a file, without depending on a cmdlet that
 # may not load.
 #
@@ -8600,6 +8780,8 @@ function Show-ExakitMarketplaceMenu {
             # line above the table. The line is the table's now: stopped and
             # cleared, nesting zeroed.
             if ($null -ne $script:UiSpinFlag) { try { Stop-ExakitSpinnerAll } catch { } }
+            # Only keys pressed once the table is up answer it (Clear-ExakitKeyBuffer).
+            Clear-ExakitKeyBuffer
             if ($python) {
                 & $python $launcher $root marketplace --states $statesPath --about $aboutPath --out $resultPath `
                     --defaults ("" + $env:EXAKIT_MARKETPLACE_PRESELECT) --only ("" + $env:EXAKIT_MARKETPLACE_ONLY) --apply

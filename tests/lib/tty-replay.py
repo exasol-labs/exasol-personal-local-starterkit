@@ -195,7 +195,10 @@ while True:
         next_key = time.time() + KEY_GAP
         if not keys:
             # Every key typed: what is left is the scenario finishing.
-            deadline = min(deadline, time.time() + (300 if WAITS else 120))
+            # TTY_REPLAY_TAIL: a replay that only looks at the screen its
+            # last key left (no Enter, so the scenario never ends) is cut
+            # this many seconds after that key instead.
+            deadline = min(deadline, time.time() + float(os.environ.get('TTY_REPLAY_TAIL') or (300 if WAITS else 120)))
         continue
     if proc.poll() is not None:
         break
@@ -209,6 +212,12 @@ raw = b''.join(out).decode('utf-8', 'replace')
 if os.environ.get('TTY_REPLAY_RAW'):
     with open(os.environ['TTY_REPLAY_RAW'], 'w', encoding='utf-8') as f:
         f.write(re.sub(r'\x1b\[[0-9;?]*[A-Za-z]|\x1b[=>]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)?|[\x01\x02]', '', raw))
+# TTY_REPLAY_BYTES=<file>: the same stream as written, escape codes and all -
+# for what only the codes show (the alternate screen switched, a clear before
+# each screen, no saved cursor position).
+if os.environ.get('TTY_REPLAY_BYTES'):
+    with open(os.environ['TTY_REPLAY_BYTES'], 'w', encoding='utf-8') as f:
+        f.write(raw)
 
 # Minimal terminal: rows, cursor, ESC[nA (up), ESC[nJ (clear to end), ESC[K, \r,
 # ESC[H (home), ESC[2J (clear all) and the alternate screen (ESC[?1049h / l):

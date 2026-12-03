@@ -152,7 +152,19 @@ for bad in "--set host=pg.example.com;DROP --set database=x --set user=u" "--set
     run plan postgresql --name bad $bad
     check "refused with exit 2: $bad" "2" "$RC"
 done
-run plan postgresql --name Bad-Name $PG_SET; check "a source name outside [a-z][a-z0-9_] is refused" "2" "$RC"
+run plan postgresql --name Bad-Name $PG_SET; check "a source name outside [a-z0-9][a-z0-9_] is refused" "2" "$RC"
+has "...naming the name to use instead" "Bad-Name is not a valid name. Use bad_name." "$OUT"
+run plan postgresql --name '!!!' $PG_SET; check "...nothing usable in it: exit 2" "2" "$RC"
+has "...asking for a letter or digit" "Use at least one letter or digit, for example sales." "$OUT"
+run --json plan postgresql --name My-DB $PG_SET
+check "--name My-DB, --json: exit 2, kind input" "2 input" "$RC $(printf '%s' "$OUT" | python3 -c 'import json,sys; t=sys.stdin.read(); print(json.loads(t[t.index("{"):])["kind"])')"
+has "...the error names the fix" '"error": "My-DB is not a valid name. Use my_db."' "$OUT"
+lacks "...no colour code in the answer" "$(printf '\033')" "$OUT"
+run plan postgresql --name 2024_sales $PG_SET; check "a digit first is a valid name now: exit 0" "0" "$RC"
+has "...its objects prefixed, so valid identifiers" '"connection": "EXAKIT_SRC_2024_SALES", "schema": "VS_2024_SALES"' "$OUT"
+run plan postgresql --name '' $PG_SET; check "an empty --name: exit 2, as it always was" "2" "$RC"
+has "...the connection has no name" "the connection has no name" "$OUT"
+lacks "...the remedy no longer says a letter first" "a letter first" "$OUT"
 for loop in localhost 127.0.0.1 ::1 LOCALHOST; do
     run plan postgresql --name sales --set host=$loop --set database=x --set user=u
     check "host=$loop is refused (it is the database itself)" "2" "$RC"
@@ -1838,6 +1850,15 @@ mgdb
 run_secret "$SECRET" connect mongodb --name mg $MG_SET --set collection=movies --secret-stdin
 check "connect: exit 0" "0" "$RC"
 has "...the collection's tables" "Virtual schema VS_MG: 3 table(s)" "$OUT"
+# MongoDB has no tips: its card has no notes, so no Notes heading under it.
+OUT="$(eng card mg 2>&1)"
+check "...its card carries no notes (no Notes heading after a MongoDB connect)" "[]" \
+    "$(printf '%s\n' "$OUT" | sed -n 's/^RESULT //p' | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin)["notes"]))')"
+check "...and the connect's result no tips" "[]" \
+    "$(printf '%s\n' "$OUT" | sed -n 's/^RESULT //p' | python3 -c 'import json, sys; print(json.dumps(json.load(sys.stdin).get("tips", [])))')"
+_mgcard="$(printf '%s\n' "$OUT" | sed -n 's/^RESULT //p')"
+lacks "...the card drawn: no Notes heading" "Notes" "$( ( . "$ROOT/setup/lib/ui.sh"; . "$ROOT/setup/lib/common.sh"; . "$ROOT/setup/lib/virtual-schemas.sh"
+    _exakit_vs_card "$_mgcard" ) 2>&1)"
 check "a native adapter has no Java probe to ask: the staged .so is given the settle time instead" "0" \
     "$(dbq 'sum("EXAKIT_FILES_PROBE_V1(" in s for s in d["statements"])')"
 check "...the CONNECTION holds the URI, the user and the password" "[\"$MG_URI\", \"reader\", true]" \
@@ -3465,13 +3486,113 @@ check "...an empty answer takes the default" 'RESULT {"value": "5432"}' "$OUT"
 OUT="$(printf '' | eng field pg host 2>&1)"; RC=$?
 check "...and is refused where the input is required" "2 FAIL host is required (Host name or address)" "$RC $OUT"
 OUT="$(printf 'Bad-Name' | eng field pg name 2>&1)"; RC=$?
-check "...the source name keeps its rule" "2" "$RC"
+check "...a typed source name is made a valid one, and says what was typed" '0 RESULT {"value": "bad_name", "typed": "Bad-Name", "changed": true}' "$RC $OUT"
+OUT="$(printf ' sales ' | eng field pg name 2>&1)"
+check "...a valid one, spaces round it, is not changed" 'RESULT {"value": "sales", "typed": "sales", "changed": false}' "$OUT"
+OUT="$(printf '' | eng field pg name 2>&1)"; RC=$?
+check "...an empty one: exit 2, the example name to colour" "2 FAIL Give the connection a name (alias), for example sales.|NAMES sales" "$RC $(printf '%s' "$OUT" | tr '\n' '|')"
+OUT="$(printf '!!!' | eng field pg name 2>&1)"; RC=$?
+check "...nothing usable: exit 2" "2 FAIL Use at least one letter or digit, for example sales.|NAMES sales" "$RC $(printf '%s' "$OUT" | tr '\n' '|')"
+OUT="$(printf '数据' | eng field pg name 2>&1)"; RC=$?
+check "...no letter or digit in ASCII: exit 2" "2 FAIL Use at least one letter or digit, for example sales." "$RC $(printf '%s' "$OUT" | head -1)"
+OUT="$(printf '' | eng --json field pg name 2>/dev/null)"
+lacks "...--json: no NAMES line in the answer" "NAMES" "$OUT"
+OUT="$(printf 'ventes-été' | eng name 2>&1)"; RC=$?
+check "name: a typed name made a valid one (the line-by-line connect)" '0 RESULT {"value": "ventes_ete", "typed": "ventes-\u00e9t\u00e9", "changed": true}' "$RC $OUT"
+OUT="$(printf '' | eng name 2>&1)"; RC=$?
+check "...an empty one refused, exit 2" "2 FAIL Give the connection a name (alias), for example sales." "$RC $(printf '%s' "$OUT" | head -1)"
 OUT="$(printf 'cG9ydA==' | eng field pg tls --base64 2>&1)"; RC=$?
 check "...the Windows bridge's base64 is decoded first (port is not a tls mode)" "2" "$RC"
 OUT="$(printf 'dmVyaWZ5' | eng field pg tls --base64 2>&1)"
 check "...and a good one passes" 'RESULT {"value": "verify"}' "$OUT"
 OUT="$(printf 'x' | eng field pg password 2>&1)"; RC=$?
 check "...a credential is never sent to be checked" "2" "$RC"
+# Atlas's string copied as it is, into the form's MongoDB URI question: the
+# user:password@ is taken out and nothing of it is used (the form asks for
+# both); the note says so. A scripted connect is not the form: its plan
+# still refuses such a uri (the MongoDB section), and --url and --set uri=
+# read and use them (paste).
+MG_NOTE="The user and password were taken out of the URI. Give them below."
+OUT="$(printf 'mongodb+srv://<db_username>:<db_password>@cluster0.38l1xcg.mongodb.net/' | eng field mongodb uri 2>&1)"; RC=$?
+check "field: a MongoDB URI with Atlas's placeholders is kept without them, with the note" \
+    "0 RESULT {\"value\": \"mongodb+srv://cluster0.38l1xcg.mongodb.net/\", \"note\": \"$MG_NOTE\"}" "$RC $OUT"
+OUT="$(printf 'mongodb://reader:Mg-s3cret-9@h1.example.com:27017/films?authSource=admin' | eng field mongodb uri 2>&1)"; RC=$?
+check "...a real user and password too, the path and query kept" \
+    "0 RESULT {\"value\": \"mongodb://h1.example.com:27017/films?authSource=admin\", \"note\": \"$MG_NOTE\"}" "$RC $OUT"
+lacks "...neither of them in the answer" "reader" "$OUT"
+OUT="$(printf 'mongodb://reader:pa/ss@word@h1.example.com/?authSource=admin' | eng field mongodb uri 2>&1)"
+check "...a password with an unencoded / and @ goes whole" \
+    "RESULT {\"value\": \"mongodb://h1.example.com/?authSource=admin\", \"note\": \"$MG_NOTE\"}" "$OUT"
+OUT="$(printf 'mongodb+srv://cluster0.example.net/?authSource=admin' | eng field mongodb uri 2>&1)"
+check "...a URI without them: as it was, no note" 'RESULT {"value": "mongodb+srv://cluster0.example.net/?authSource=admin"}' "$OUT"
+OUT="$(printf 'mongodb://reader:Mg-s3cret-9@h1.example.com/?authSource=sales' | eng field mongodb uri 2>&1)"; RC=$?
+check "...the URI's other rules still hold: authSource=sales refused, exit 2" "2" "$RC"
+lacks "...without quoting the password" "Mg-s3cret-9" "$OUT"
+# A password with an unencoded / and ? is not taken out (what follows the
+# first / is the path): the URI is refused as one that carries credentials,
+# never quoted back - in the form, a scripted plan or a connect.
+MG_ODD='mongodb://u:SECRETp/a?b@host/db'
+OUT="$(printf '%s' "$MG_ODD" | eng field mongodb uri 2>&1)"; RC=$?
+check "field: a URI whose password has an unencoded / and ? is refused, exit 2" "2" "$RC"
+has "...as a URI that carries credentials" "the MongoDB URI carries credentials (user:password@)" "$OUT"
+lacks "...the password in none of what is said" "SECRET" "$OUT"
+OUT="$(eng plan mongodb --name mg --set "uri=$MG_ODD" --set database=d --set collection=c --set user=u 2>&1)"
+has "...a scripted plan refuses it the same way" "the MongoDB URI carries credentials (user:password@)" "$OUT"
+lacks "...without the password" "SECRET" "$OUT"
+OUT="$(eng --json plan mongodb --name mg --set "uri=$MG_ODD" --set database=d --set collection=c --set user=u 2>&1)"
+lacks "...nor in its --json answer" "SECRET" "$OUT"
+OUT="$(printf 'mongodb://u:12?SECRET@host/db' | eng field mongodb uri 2>&1)"
+lacks "...nor a password of digits, then ?" "SECRET" "$OUT"
+# FED-10: an @ in the path of a URI whose authority is hosts (a database
+# my@db) is not the end of user:password@: the host typed is kept, never cut
+# to what follows the @, and the URI is refused.
+OUT="$(printf 'mongodb://h1.example.com:27017/my@db' | eng field mongodb uri 2>&1)"; RC=$?
+check "field: an @ in the path keeps the host, the URI refused, exit 2" "2" "$RC"
+lacks "...never read as user:password@ with the host after it" "$MG_NOTE" "$OUT"
+lacks "...never answered with another host" 'mongodb://db' "$OUT"
+OUT="$(printf 'mongodb://h1.example.com:27017,h2.example.com:27017/team@x/?replicaSet=rs0' | eng field mongodb uri 2>&1)"
+lacks "...a replica set keeps both its hosts" 'mongodb://x/' "$OUT"
+# An @ in an option's value or in the fragment is refused as one that carries
+# credentials too, never quoted (SEC-10): a password shaped 7/... reads the
+# same as a host, a port and options or a fragment, so no @ is ever quoted.
+for MG_AT in 'mongodb://h/?appName=me@x' 'mongodb://h/?tlsCAFile=/a@b/ca.pem' 'mongodb://h/#frag@x'; do
+    OUT="$(eng plan mongodb --name mg --set "uri=$MG_AT" --set database=d --set collection=c --set user=u 2>&1)"
+    has "an @ in the options or the fragment ($MG_AT): refused as credentials" "carries credentials" "$OUT"
+    lacks "...the URI not quoted" "is not a valid mongodb-uri" "$OUT"
+done
+OUT="$(printf 'mongodb://h/?appName=me@x' | eng field mongodb uri 2>&1)"; RC=$?
+check "...the form the same, exit 2" "2" "$RC"
+has "...as credentials" "the MongoDB URI carries credentials (user:password@)" "$OUT"
+lacks "...the URI not quoted" "appName" "$OUT"
+# SEC-10: a password of digits, a / and then a # or ?name= (alice:7/...#y@)
+# makes alice:7 read as a host with a port: refused as credentials, the
+# password nowhere - in the form, a scripted plan or its --json answer.
+for MG_PW in 'mongodb+srv://alice:7/SECRETpw#y@cluster0.abc.mongodb.net/?retryWrites=true' \
+             'mongodb://alice:2024/SECRETpw?a=b@h1/db' 'mongodb://alice:7/x?SECRETpw;a=b@h1/db' \
+             'mongodb://alice:7/x?q&a=SECRETpw@h1/db'; do
+    OUT="$(printf '%s' "$MG_PW" | eng field mongodb uri 2>&1)"; RC=$?
+    check "field: $MG_PW is refused, exit 2" "2" "$RC"
+    has "...as a URI that carries credentials" "the MongoDB URI carries credentials (user:password@)" "$OUT"
+    lacks "...the password not in the form's answer" "SECRETpw" "$OUT"
+    OUT="$(eng plan mongodb --name mg --set "uri=$MG_PW" --set database=d --set collection=c --set user=u 2>&1)"
+    has "...a scripted plan refuses it the same way" "the MongoDB URI carries credentials (user:password@)" "$OUT"
+    lacks "...without the password" "SECRETpw" "$OUT"
+    OUT="$(eng --json plan mongodb --name mg --set "uri=$MG_PW" --set database=d --set collection=c --set user=u 2>&1)"
+    has "...its --json answer the same" "carries credentials" "$OUT"
+    lacks "...without the password" "SECRETpw" "$OUT"
+    lacks "...the log without it too" "SECRETpw" "$(cat "$HOME_K"/logs/virtual-schemas-*.log 2>/dev/null)"
+done
+# The shapes a password with an unencoded / ? # takes are still refused
+# without a word of it: after an authority that is no host list, in the path,
+# and in an option with no name= in front of the @.
+for MG_PW in 'mongodb://u:SECRETp/a?b@host/db' 'mongodb://u:12?SECRET@host' 'mongodb://u:12/SECRET@host/db' \
+             'mongodb://u:12/a?SECRET@host' 'mongodb://u:12#SECRET@host' 'mongodb://u:a?SECRET@c@host'; do
+    OUT="$(eng plan mongodb --name mg --set "uri=$MG_PW" --set database=d --set collection=c --set user=u 2>&1)"
+    has "a password with an unencoded / ? or # ($MG_PW): still refused as credentials" "carries credentials" "$OUT"
+    lacks "...without the password" "SECRET" "$OUT"
+    OUT="$(printf '%s' "$MG_PW" | eng field mongodb uri 2>&1)"
+    lacks "...nor in the form" "SECRET" "$OUT"
+done
 
 printf '\n== exakit connect on a terminal: menu, panel, review, live table ==\n'
 # tty-replay.py runs the scenario under a real pty and replays the escape codes
@@ -3624,16 +3745,27 @@ import json, sys; d = json.load(open(sys.argv[1])); d["sources"]["pg.example.com
 PY
     OUT="$(printf 'tuione' | eng field pg name 2>&1)"; RC=$?
     check "field: a name already taken is refused before anything runs, exit 3" "3" "$RC"
+    OUT="$(printf 'TuiOne!' | eng field pg name 2>&1)"; RC=$?
+    check "...checked on the name it is made: TuiOne! is tuione, taken, exit 3" "3" "$RC"
+    has "...in full sentences, the name to colour after them" "FAIL A source named tuione already exists (postgresql). Choose another name, or remove it first with exakit source remove tuione. To point it at a new address instead, run exakit connect postgresql --name tuione --set <input>=<new value>.
+NAMES tuione" "$OUT"
+    lacks "...no semicolon in what the user reads" ";" "$OUT"
     # Two sources at 80 columns, the second unreachable: one row each, and the
     # failure's whole sentence under the table rather than in a cell.
-    TUI_COLS=80 tui connect-tui-scenario.sh "Connect 2 sources" 4 \
-        "${MENU}$(down_to mysql) ${MENU}jj$MENU $MENU\r$Q_PASTE\r${Q_NAME}tuimy\r${Q_HOST}my.example.com\r$Q_PORT\r${Q_DB}shop\r${Q_USER}reader\r${Q_PW}pw\r$Q_TLS\r$Q_CA\r$Q_SUM\r$Q_PASTE\r${Q_NAME}tuitwo\r${Q_HOST}pg.example.com\r$Q_PORT\r${Q_DB}sales\r$Q_SCHEMA\r${Q_USER}reader\r${Q_PW}pw\r$Q_TLS\r$Q_CA\r$Q_SUM\r"
+    # The second form's first name is the first's once fixed (Tui-My is tui_my):
+    # refused in this list, in a full sentence.
+    TTY_REPLAY_RAW="$WORK/two.raw" TUI_COLS=80 tui connect-tui-scenario.sh "Connect 2 sources" 4 \
+        "${MENU}$(down_to mysql) ${MENU}jj$MENU $MENU\r$Q_PASTE\r${Q_NAME}tui_my\r${Q_HOST}my.example.com\r$Q_PORT\r${Q_DB}shop\r${Q_USER}reader\r${Q_PW}pw\r$Q_TLS\r$Q_CA\r$Q_SUM\r$Q_PASTE\r${Q_NAME}Tui-My\r${Q_NAME}tuitwo\r${Q_HOST}pg.example.com\r$Q_PORT\r${Q_DB}sales\r$Q_SCHEMA\r${Q_USER}reader\r${Q_PW}pw\r$Q_TLS\r$Q_CA\r$Q_SUM\r"
     check "two sources: still one table" "0" "$TUI_RC"
     lacks "...no Connect all 2 now? either" "Connect all" "$TUI_SCREEN"
     has "...the one that worked" "✓ VS_TUITWO · 1 table" "$TUI_SCREEN"
     has "...the one that did not, in a few words" "✗ the source did not answer" "$TUI_SCREEN"
-    has "...and in the engine's words below the table" "tuimy did not connect:" "$TUI_SCREEN"
-    check "...nothing kept for the failed one" "no" "$([ -d "$HOME_K/sources/tuimy" ] && echo yes || echo no)"
+    has "...and in the engine's words below the table" "tui_my did not connect:" "$TUI_SCREEN"
+    check "...nothing kept for the failed one" "no" "$([ -d "$HOME_K/sources/tui_my" ] && echo yes || echo no)"
+    # 80 columns: the sentence wraps after "Choose".
+    has "...a name another form in this list took, once fixed, is refused" \
+        "✗ tui_my is already the name of another source in this list. Choose
+      another name." "$(tr -d '\r' < "$WORK/two.raw")"
 
     # Java missing: the row says so, and below the table the kit installs it with
     # no question - picking the source was the permission - in one line that
@@ -3856,6 +3988,65 @@ PY
     else
         pass "PowerShell S3 draft: skipped (no pwsh)"
     fi
+    # MongoDB: the example above the URI question; Atlas's string copied as
+    # it is, user:password@ and all, is kept without them - neither the
+    # placeholders nor a real user and password are used anywhere - one line
+    # under the panel says so, and Username and Password are asked as usual.
+    Q_URI="$(when 'MongoDB URI *:')"
+    MG_HINT="  For example mongodb+srv://cluster0.abc12.mongodb.net/ or mongodb://host:27017/"
+    MG_NOTE_ROW="    • The user and password were taken out of the URI. Give them below."
+    MG_PW='Mg-r3al-Secret'
+    for _mg in bash ps; do
+        if [ "$_mg" = ps ] && ! command -v pwsh >/dev/null 2>&1; then
+            pass "PowerShell MongoDB URI: skipped (no pwsh)"; continue
+        fi
+        _mgw="MongoDB"; _mgs=connect-tui-scenario.sh; [ "$_mg" = ps ] && { _mgw="PowerShell: MongoDB"; _mgs=connect-tui-scenario-ps.sh; }
+        # 1. Atlas's placeholders: the real user and password typed after.
+        mgdb
+        TTY_REPLAY_RAW="$WORK/tui.raw" TUI_ARGS="mongodb --name tuimg$_mg --set database=sample_mflix --set collection=movies" \
+        TUI_PS_SOURCE=mongodb TUI_PS_NAME="tuimg$_mg" TUI_PS_SETS="database=sample_mflix collection=movies" \
+            tui "$_mgs" "1 of 1 · MongoDB" 2 \
+            "${Q_URI}mongodb+srv://<db_username>:<db_password>@cluster0.example.net/?authSource=admin\r${Q_USER}reader\r$Q_PW$SECRET\r$Q_SUM\r"
+        check "$_mgw, Atlas's string with its placeholders: one panel, one table" "0" "$TUI_RC"
+        TUI_RAW="$(tr -d '\r' < "$WORK/tui.raw")"
+        has "...the example above the URI question" "$MG_HINT" "$TUI_RAW"
+        check "...said under the panel, in one line" "yes" \
+            "$(printf '%s\n' "$TUI_RAW" | grep -qxF "$MG_NOTE_ROW" && echo yes || echo no)"
+        lacks "...never refused" "carries credentials" "$TUI_RAW"
+        # (The row keeps the value's end when the panel is narrower than it.)
+        has "...the panel's row is the URI without them" "cluster0.example.net/?authSource=admin" \
+            "$(printf '%s\n' "$TUI_RAW" | grep 'MongoDB URI' | grep -v 'db_password')"
+        has "...Username still asked" "Username *:" "$TUI_RAW"
+        has "...and Password" "Password * (hidden" "$TUI_RAW"
+        has "...it connects" "VS_TUIMG$(printf '%s' "$_mg" | tr '[:lower:]' '[:upper:]') · " "$TUI_SCREEN"
+        check "...with the URI kept clean, the user typed and the password typed" \
+            "mongodb+srv://cluster0.example.net/?authSource=admin|reader|$SECRET" \
+            "$(dbq 'd["connections"]["EXAKIT_SRC_TUIMG'"$(printf '%s' "$_mg" | tr '[:lower:]' '[:upper:]')"'"]["url"] + "|" + d["connections"]["EXAKIT_SRC_TUIMG'"$(printf '%s' "$_mg" | tr '[:lower:]' '[:upper:]')"'"]["user"] + "|" + d["connections"]["EXAKIT_SRC_TUIMG'"$(printf '%s' "$_mg" | tr '[:lower:]' '[:upper:]')"'"]["secret"]')"
+        lacks "...the placeholder never the user" "db_username" "$(cat "$STATE") $(cat -v "$TUI_LOG" 2>/dev/null)"
+        eng remove "tuimg$_mg" >/dev/null 2>&1
+        # 2. A real user and password in the URI: neither used, the password
+        # in no screen, file, log or record (only the terminal's echo of the
+        # line as it was typed, which the redraw clears).
+        mgdb
+        : > "$TUI_LOG"
+        TTY_REPLAY_RAW="$WORK/tui.raw" TUI_ARGS="mongodb --name tuimr$_mg --set database=sample_mflix --set collection=movies" \
+        TUI_PS_SOURCE=mongodb TUI_PS_NAME="tuimr$_mg" TUI_PS_SETS="database=sample_mflix collection=movies" \
+            tui "$_mgs" "1 of 1 · MongoDB" 2 \
+            "${Q_URI}$(pasted "mongodb+srv://mgwriter:$MG_PW@cluster0.example.net/?authSource=admin")\r${Q_USER}reader\r$Q_PW$SECRET\r$Q_SUM\r"
+        check "$_mgw, a URI with a real user and password: one panel, one table" "0" "$TUI_RC"
+        TUI_RAW="$(tr -d '\r' < "$WORK/tui.raw")"
+        check "...said under the panel" "yes" "$(printf '%s\n' "$TUI_RAW" | grep -qxF "$MG_NOTE_ROW" && echo yes || echo no)"
+        has "...Username still asked" "Username *:" "$TUI_RAW"
+        _MGU="$(printf '%s' "$_mg" | tr '[:lower:]' '[:upper:]')"
+        check "...the user and password typed are the ones used" "reader|$SECRET" \
+            "$(dbq 'd["connections"]["EXAKIT_SRC_TUIMR'"$_MGU"'"]["user"] + "|" + d["connections"]["EXAKIT_SRC_TUIMR'"$_MGU"'"]["secret"]')"
+        lacks "...the URI's user is used nowhere" "mgwriter" "$(cat "$STATE") $(cat "$TUI_LOG" 2>/dev/null) $(grep -r mgwriter "$HOME_K" 2>/dev/null)"
+        lacks "...the URI's password in no record, log or kit file" "$MG_PW" "$(cat "$STATE") $(cat "$TUI_LOG" 2>/dev/null) $(grep -r "$MG_PW" "$HOME_K" 2>/dev/null)"
+        lacks "...nor on the screen left behind" "$MG_PW" "$TUI_SCREEN"
+        check "...nor drawn by the form: only the terminal's echo of the typed line" "1" \
+            "$(printf '%s\n' "$TUI_RAW" | grep -o "$MG_PW" | wc -l | tr -d ' ')"
+        eng remove "tuimr$_mg" >/dev/null 2>&1
+    done
 fi
 # The twins carry the same flow.
 for fn in Invoke-ExakitVsTui Invoke-ExakitVsPick Invoke-ExakitVsTuiForm Invoke-ExakitVsTuiRun Test-ExakitVsTuiOk Read-ExakitVsTuiFolder; do
@@ -4589,7 +4780,7 @@ if command -v python3 >/dev/null 2>&1; then
     # (schema) it takes it, on one without (ca) it leaves it empty; 3 asks the
     # port again.
     TTY_REPLAY_RAW="$RAW" TUI_ARGS="pg" tui connect-tui-scenario.sh "1 of 1 · PostgreSQL" 2 \
-        "${Q_PASTE}postgres://reader@pg.example.com:5433/sales\r$Q_USE\r$Q_NAME\r${Q_NAME}tuipaste\r$Q_SCHEMA\r$Q_PW\r$Q_PW$TUI_SECRET$(pasted '\x1b[D')$(pasted '\x1b[3~')\r$Q_TLS\r$Q_CA\r${Q_SUM}3\r$(when 'Port (- clears it)')5432\r$Q_SUM\r"
+        "${Q_PASTE}postgres://reader@pg.example.com:5433/sales\r$Q_USE\r$Q_NAME\r${Q_NAME}!!!\r${Q_NAME}TuiPaste\r$Q_SCHEMA\r$Q_PW\r$Q_PW$TUI_SECRET$(pasted '\x1b[D')$(pasted '\x1b[3~')\r$Q_TLS\r$Q_CA\r${Q_SUM}3\r$(when 'Port (- clears it)')5432\r$Q_SUM\r"
     check "a pasted string, a refused Enter, one answer changed: one panel, one table" "0" "$TUI_RC"
     TUI_RAW="$(tr -d '\r' < "$RAW")"
     has "the panel marks a required field with a star after its label" "│     Host name or address *              " "$TUI_RAW"
@@ -4606,7 +4797,10 @@ if command -v python3 >/dev/null 2>&1; then
     has "...then one key decides" "Enter to use it · e to paste it again · Esc/n to type the fields instead" "$TUI_RAW"
     has "...and the string stays under the panel" "Read: postgres://reader@pg.example.com:5433/sales" "$TUI_SCREEN"
     has "the question ends in the star too" "Name (alias) for this connection *:" "$TUI_RAW"
-    has "...Enter on an empty required field is refused, in one line" "Name (alias) for this connection is required" "$TUI_RAW"
+    has "...Enter on an empty name is refused, in one line, with an example" "Give the connection a name (alias), for example sales." "$TUI_RAW"
+    has "...a name with nothing usable in it is refused" "Use at least one letter or digit, for example sales." "$TUI_RAW"
+    has "...a name typed in capitals is made a valid one, and that is said under the panel" "Saved as tuipaste (from TuiPaste)." "$TUI_RAW"
+    has "...the panel holds the name it became" "$(prow 'Name (alias) for this connection *' 'tuipaste')" "$TUI_RAW"
     has "...an optional one shows the default Enter takes, no star" "Schema [public]:" "$TUI_RAW"
     has "the fields the string filled are marked" "$(prow 'Host name or address *' 'pg.example.com (from the string)')" "$TUI_SCREEN"
     lacks "...and not asked" "Host name or address *:" "$TUI_RAW"
@@ -4712,7 +4906,7 @@ if command -v python3 >/dev/null 2>&1; then
     Q_LNAME="$(when 'Name (alias) for this connection (lower case, e.g. sales) *')"
     Q_LPASTE="$(when 'Connection string (hidden) - paste + Enter, or Enter alone for the fields:')"
     TTY_REPLAY_RAW="$RAW" TTY_REPLAY_CTTY=1 TUI_PLAIN=1 TUI_ARGS="pg" tui connect-tui-scenario.sh "none" 0 \
-        "${Q_LPASTE}garbage string\r${Q_LPASTE}$(pasted "jdbc:postgresql://pg.example.com:5432/sales?user=reader&password=$URLPW&ApplicationName=$LONGX\rzz2nd\r")$Q_USE\r$Q_LNAME\r${Q_LNAME}linepg\r$(when 'Schema [public]')\r$(when 'TLS (verify/require/disable) [verify]')\r$(when 'a public CA too')\r"
+        "${Q_LPASTE}garbage string\r${Q_LPASTE}$(pasted "jdbc:postgresql://pg.example.com:5432/sales?user=reader&password=$URLPW&ApplicationName=$LONGX\rzz2nd\r")$Q_USE\r$Q_LNAME\r${Q_LNAME}!!!\r${Q_LNAME}LinePG\r$(when 'Schema [public]')\r$(when 'TLS (verify/require/disable) [verify]')\r$(when 'a public CA too')\r"
     TUI_RAW="$(tr -d '\r' < "$RAW")"
     has "line by line: the connection string is asked first, hidden" "Connection string (hidden) - paste + Enter, or Enter alone for the fields:" "$TUI_RAW"
     has "...under the hint and one form per line" "$(printf '%s\n' "    • Paste the source's connection string, for example:" '        jdbc:postgresql://host:5432/db' '        postgres://user@host:5432/db' '        host[:port][/database]')" "$TUI_RAW"
@@ -4731,7 +4925,9 @@ if command -v python3 >/dev/null 2>&1; then
     lacks "...no star on it" "Schema *" "$TUI_RAW"
     lacks "...and the words are gone" "(required)" "$TUI_RAW"
     lacks "...both of them" "(optional)" "$TUI_RAW"
-    has "...an empty required answer is refused" "Name (alias) for this connection is required" "$TUI_RAW"
+    has "...an empty name is refused, with an example" "Give the connection a name (alias), for example sales." "$TUI_RAW"
+    has "...a name with nothing usable in it is refused" "Use at least one letter or digit, for example sales." "$TUI_RAW"
+    has "...a name typed in capitals is made a valid one, and that is said" "    Saved as linepg (from LinePG)." "$TUI_RAW"
     lacks "...and the password prompt is skipped" "Password (input hidden):" "$TUI_RAW"
     lacks "...a 1500-character paste read whole, its second line answering nothing, never shown" "zz2nd" "$TUI_RAW"
     check "...the string's password reaches the CONNECTION" "$URLPW" "$(dbq 'd["connections"]["EXAKIT_SRC_LINEPG"]["secret"]')"
@@ -4848,7 +5044,7 @@ if command -v python3 >/dev/null 2>&1; then
     run disconnect tuire
     OUT="$(printf 'tuire' | eng field pg name 2>&1)"; RC=$?
     check "...the form refuses the disconnected name (exit 3)" "3" "$RC"
-    has "...naming the reconnect by name, in plain sentences" "A source named tuire already exists (postgresql) and is disconnected. Choose another name, or reconnect it with the inputs it was connected with: exakit connect postgresql --name tuire" "$OUT"
+    has "...naming the reconnect by name, in plain sentences" "A source named tuire already exists (postgresql) and is disconnected. Choose another name, or reconnect it with the inputs it was connected with: exakit connect postgresql --name tuire." "$OUT"
     lacks "...no semicolon in what the user reads" ";" "$OUT"
     run remove tuire
 fi
@@ -4885,6 +5081,68 @@ has "colour: the star is the palette's red (UI_ERR)" "Host name or address<E>[0m
 has "...in the question too" "ASK Host name or address <E>[1;31m*<E>[0m []" "$OUT"
 has "...and the legend's" "<E>[1;31m*<E>[0m" "$OUT"
 
+# The names in a name message: the kit's green (UI_ACCENT, as a command the
+# reader may type) where there is colour, plain where there is none, never in
+# quotes; the log keeps the plain words.
+nameform() { # nameform <colour:1|0> - a refusal, the Saved line, a line-by-line error; ESC shown as <E>
+    ( if [ "$1" = 1 ]; then unset NO_COLOR; else NO_COLOR=1; export NO_COLOR; fi
+      . "$ROOT/setup/lib/ui.sh"; . "$ROOT/setup/lib/common.sh"; . "$ROOT/setup/lib/virtual-schemas.sh"
+      [ "$1" = 1 ] && UI_ACCENT=$'\033[38;5;35m' UI_DIM=$'\033[2m' UI_RESET=$'\033[0m'
+      EXAKIT_LOG_FILE="$WORK/nameform.log"; : > "$EXAKIT_LOG_FILE"
+      _EVT_COLS=80; _EVT_IN=72; _EVT_SP="$(printf '%160s' '')"; _EVT_HR="$(printf '%160s' '' | tr ' ' '-')"
+      _EVT_NF=1; _EVT_LW=34; _EVT_NOTES=""; _EVT_ON_SCREEN=0
+      _EVT_LAB=("Name (alias) for this connection"); _EVT_KIND=(source-name); _EVT_REQ=(1); _EVT_DEF=("")
+      _EVT_VAL=("my_db"); _EVT_DONE=(1); _EVT_FROM=("")
+      _EVT_SAVED_AS=my_db; _EVT_SAVED_FROM=My-DB
+      _exakit_vs_tui_frame "1 of 1" -1; printf '%s' "$_EVT_BUF"
+      _exakit_vs_tui_say "x" "A source named my_db already exists (snowflake). Choose another name, or remove it first with exakit source remove my_db." my_db
+      _exakit_vs_name_error "Use at least one letter or digit, for example sales." sales
+      printf 'LOG %s\n' "$(cat "$EXAKIT_LOG_FILE")" ) 2>&1 | sed $'s/\033/<E>/g'
+}
+OUT="$(nameform 1)"
+has "colour: the fixed name green in the Saved line, the rest dim" "<E>[2mSaved as <E>[38;5;35mmy_db<E>[0m<E>[2m (from My-DB).<E>[0m" "$OUT"
+has "...the source name green in a refusal, wherever it stands as a word" "A source named <E>[38;5;35mmy_db<E>[0m already exists (snowflake)." "$OUT"
+has "...the example name green in a line-by-line error" "for example <E>[38;5;35msales<E>[0m." "$OUT"
+lacks "...never in quotes" "'my_db'" "$OUT"
+lacks "...the log keeps the plain words" "LOG ERROR Use at least one letter or digit, for example <E>" "$OUT"
+OUT="$(nameform 0)"
+has "no colour: the Saved line plain" "    Saved as my_db (from My-DB)." "$OUT"
+has "...a refusal plain" "A source named my_db already exists (snowflake)." "$OUT"
+has "...a line-by-line error plain" "Use at least one letter or digit, for example sales." "$OUT"
+lacks "...no colour code anywhere" "<E>" "$OUT"
+lacks "...and no quotes" '"my_db"' "$OUT"
+
+# A name typed line by line that the fix changed onto a source already is the
+# form's refusal (cli.py name <connector>), asked again: only a name typed
+# exactly takes a source's record (re-point, reconnect).
+run_secret "$SECRET" connect postgresql --name namefold $PG_SET --secret-stdin
+check "a source a typed name could fold onto: connected" "0" "$RC"
+OUT="$(printf 'NameFold' | eng name postgresql 2>&1)"; RC=$?
+check "name <connector>: a changed name that is a source is refused, exit 3" "3" "$RC"
+has "...in the form's words" "FAIL A source named namefold already exists (postgresql). Choose another name, or remove it first with exakit source remove namefold." "$OUT"
+has "...its name for the terminal to colour" "NAMES namefold" "$OUT"
+OUT="$(printf 'namefold' | eng name postgresql 2>&1)"; RC=$?
+check "...a name typed exactly is taken, exit 0" "0" "$RC"
+has "...as it was typed" '"value": "namefold"' "$OUT"
+OUT="$(printf 'NameFold' | eng name 2>&1)"; RC=$?
+check "...without a connector the name alone is made valid, as before" "0" "$RC"
+foldline() { # foldline - _exakit_vs_line_name with NameFold typed, then newfold
+    printf '0\n' > "$WORK/foldline.n"
+    _exakit_prompt_tty() { printf '/dev/tty\n'; }
+    prompt_text() {
+        _fl_n=$(( $(cat "$WORK/foldline.n") + 1 )); printf '%s\n' "$_fl_n" > "$WORK/foldline.n"
+        if [ "$_fl_n" = 1 ]; then printf 'NameFold\n'; else printf 'newfold\n'; fi
+    }
+    printf 'GOT %s\n' "$(_exakit_vs_line_name 1 postgresql)"
+    printf 'ASKED %s\n' "$(cat "$WORK/foldline.n")"
+}
+OUT="$(NO_COLOR=1 urlsh foldline)"
+has "line by line: a typed name the fix folds onto a source is refused in the form's words" "A source named namefold already exists (postgresql). Choose another name" "$OUT"
+has "...and asked again: the second answer is the name" "GOT newfold" "$OUT"
+has "...asked twice" "ASKED 2" "$OUT"
+lacks "...never Saved as the source's name" "Saved as namefold" "$OUT"
+run remove namefold
+
 # Without a terminal - a pipe, --json - nothing is asked and nothing is marked.
 OUT="$(printf '%s' "$SECRET" | urlsh cmd_connect pg --name pipeform $PG_SET)"; RC=$?
 check "a pipe: the credential on stdin connects as before, exit 0" "0" "$RC"
@@ -4893,6 +5151,12 @@ lacks "...no connection string" "Connection string" "$OUT"
 run remove pipeform
 OUT="$(urlsh cmd_connect pg --name jsonform $PG_SET --dry-run --json </dev/null)"; RC=$?
 check "--json: exit 0" "0" "$RC"
+OUT2="$(urlsh cmd_connect pg --name My-DB $PG_SET --dry-run --json </dev/null)"; RC2=$?
+check "exakit connect --name My-DB --json: refused, exit 2" "2" "$RC2"
+has "...the error names the name to use" '"error": "My-DB is not a valid name. Use my_db."' "$OUT2"
+lacks "...no colour code in the answer" "$(printf '\033')" "$OUT2"
+OUT2="$(urlsh cmd_connect pg --name 2024_sales $PG_SET --dry-run --json </dev/null)"; RC2=$?
+check "exakit connect --name 2024_sales --json: accepted, exit 0" "0" "$RC2"
 lacks "...no marks" "* required" "$OUT"
 lacks "...no connection string" "Connection string" "$OUT"
 # Which field a plan's refusal names: input names first, as whole words; labels
@@ -4911,7 +5175,9 @@ check "a refusal naming host goes to host" "1" "$(named 'host is required (Host 
 check "...one naming ca and tls opens the summary" "-2" "$(named 'ca is used to verify the server, so it needs tls=verify (not require)')"
 check "...Port is not in report or export" "-1" "$(named 'the report could not be exported')"
 check "...a label counts when no name does, as a whole word in any case" "6" "$(named 'the username may not read this')"
-check "...the source name is named as such, not by the bare word name" "0" "$(named 'the source name must be lower case')"
+check "...the source name is named as such, not by the bare word name" "0" "$(named 'the source name is taken')"
+check "...and by the refusal of a --name that is not one" "0" "$(named 'My-DB is not a valid name. Use my_db.')"
+check "...or has nothing usable in it" "0" "$(named 'Use at least one letter or digit, for example sales.')"
 check "...so a value that is not a valid name names only its input" "2" "$(named "port='x y' is not a valid name")"
 check "...the MongoDB URI with user: names uri and user, not user alone" "-2" \
     "$(named 'the MongoDB URI carries credentials (user:password@): give the user with --set user=...')"
@@ -5620,6 +5886,107 @@ has "exakit source at a terminal: a box of every source" "-- Sources" "$ROWS"
 check "...a row each: name, connector, status, tables" "1" \
     "$(printf '%s\n' "$ROWS" | awk '/^-- /{n++} n==1' | grep -c '^jsonok  *PostgreSQL  *✗ password rejected  *[0-9-]*$')"
 has "...Enter opens it: the card and its menu" "Tables and columns" "$ROWS"
+lacks "no terminal: the picker never takes the alternate screen" "$(printf '\033[?1049h')" "$JOUT"
+lacks "...nor clears the screen" "$(printf '\033[2J')" "$JOUT"
+# A name longer than a cell (40 characters, the longest a fixed name is) is cut
+# in the box only: Enter opens the source by its whole name.
+LONGSRC=a_sales_eu_2024_quarterly_revenue_by_reg
+run_secret "$SECRET" connect postgresql --name "$LONGSRC" $PG_SET --secret-stdin
+check "a source with a 40-character name: connected" "0" "$RC"
+menusrc "1 0 0" _exakit_vs_source_picker
+has "...its row is cut in the box" "a_sales_eu_2024_quarterly_revenue…" "$(cat "$WORK/menu.rows")"
+has "...Enter opens it by its whole name" "card $LONGSRC" "$(cat "$WORK/json.argv")"
+lacks "...never by the cut one" "card a_sales_eu_2024_quarterly_revenue…" "$(cat "$WORK/json.argv")"
+run remove "$LONGSRC"
+
+printf '\n== exakit source at a terminal: one screen at a time ==\n'
+# source-menu-scenario.sh: the picker and the menu, shipping code, under a real
+# pty; the engine and the actions are stand-ins. TTY_REPLAY_BYTES keeps the
+# escape codes (the alternate screen, the clears), TTY_REPLAY_RAW the text
+# drawn on the way. The scenario has no box on its final screen (the person's
+# own screen is back): the replay's own verdict is not the assertion here.
+SM_BYTES="$WORK/source-menu.bytes"; SM_RAW="$WORK/source-menu.raw"
+smenu() { # smenu <keys> [mode] - the replay; its stream in SM_BYTES and SM_RAW
+    rm -f "$SM_BYTES"
+    SOURCE_MODE="${2:-picker}" TTY_REPLAY_CTTY=1 TTY_REPLAY_BYTES="$SM_BYTES" TTY_REPLAY_RAW="$SM_RAW" \
+        tui source-menu-scenario.sh "sales · PostgreSQL" 0 "$1"
+    [ -f "$SM_BYTES" ] || : > "$SM_BYTES"
+    SM_TEXT="$(tr -d '\r' < "$SM_RAW")"
+}
+# smcount <text> - how many times the escape-coded stream holds <text>.
+smcount() { python3 -c 'import sys; print(open(sys.argv[1], encoding="utf-8").read().count(sys.argv[2].encode().decode("unicode_escape")))' "$SM_BYTES" "$1"; }
+SM_OPEN="$(when 'Enter to open')"; SM_CHOOSE="$(when 'Enter to choose')"; SM_BACK="$(when 'Enter: back to sales')"
+# Open sales, Test it now (one down), Enter back, q to the list, q out.
+smenu "${SM_OPEN}\r${SM_CHOOSE}j\r${SM_BACK}\r${SM_CHOOSE}q${SM_OPEN}q"
+check "the picker takes the alternate screen once, and leaves it" "1 1" "$(smcount '\x1b[?1049h') $(smcount '\x1b[?1049l')"
+has "...the replay agrees: entered once, left" "=== alternate screen: entered 1 times, left ===" "$TUI_OUT"
+has "...the person's screen is back as it was" "BEFORE THE MENU" "$TUI_SCREEN"
+lacks "...nothing of the menu stays on it" "Sources" "$TUI_SCREEN"
+has "...q on the card, then q on the list: out, nothing held" "SOURCE RC=0 HELD=" "$TUI_SCREEN"
+has "only one card is ever on the screen, however many actions" "=== worst instant: 1 tables on screen, 1 on one line ===" "$TUI_OUT"
+check "...each list and each card is drawn on a cleared screen" "ok" "$(python3 -c 'import re, sys
+s = re.sub(r"\x1b\[[0-9;]*m", "", open(sys.argv[1], encoding="utf-8").read())
+marks = ["╭─ Sources", "╭─ sales · PostgreSQL"]
+at = sorted(i for m in marks for i in range(len(s)) if s.startswith(m, i))
+prev, bad = 0, 0
+for i in at:
+    if "\x1b[2J" not in s[prev:i]: bad += 1
+    prev = i
+print("ok" if at and not bad else "%d of %d drawn without a clear" % (bad, len(at)))' "$SM_BYTES")"
+check "...and the in-place redraw never saves or restores the cursor (ESC 7/8, ESC [s/u)" "0 0 0 0" \
+    "$(smcount '\x1b7') $(smcount '\x1b8') $(smcount '\x1b[s') $(smcount '\x1b[u')"
+has "an action's result is under its title: ▸ <action> · <name>" "▸ Test it now · sales
+
+  CHECKED sales: ready
+
+  Enter: back to sales" "$SM_TEXT"
+check "...its screen cleared first: the title is the first thing on it" "ok" "$(python3 -c 'import re, sys
+s = re.sub(r"\x1b\[[0-9;]*m", "", open(sys.argv[1], encoding="utf-8").read())
+i = s.index("▸ Test it now")
+print("ok" if s.rfind("\x1b[2J", 0, i) > s.rfind("What do you want to do?", 0, i) else "no clear before the title")' "$SM_BYTES")"
+check "back on the card, the cursor is on the action used last" "❯ Test it now                 (check)" \
+    "$(printf '%s\n' "$SM_TEXT" | sed -n '/Enter: back to sales/,$p' | grep -m1 '❯' | sed 's/^ *//')"
+check "q on the card is back to the list" "1" \
+    "$(printf '%s\n' "$SM_TEXT" | sed -n '/Enter: back to sales/,$p' | grep -c '╭─ Sources')"
+
+# Tables and columns: the output in the reader, scrolled; q there is the card.
+smenu "${SM_OPEN}\r${SM_CHOOSE}\r$(when 'PgUp/PgDn scroll')q${SM_CHOOSE}q${SM_OPEN}q"
+has "Tables and columns: in the reader, its title first" "▸ Tables and columns · sales" "$SM_TEXT"
+has "...a list longer than the screen scrolls" "Enter: back to sales · ↑/↓ PgUp/PgDn scroll · 1-" "$SM_TEXT"
+check "...inside the source's own alternate screen: never a second one" "1 1" "$(smcount '\x1b[?1049h') $(smcount '\x1b[?1049l')"
+check "...q in the reader is the card, with no Enter to wait for" "0" "$(printf '%s\n' "$SM_TEXT" | grep -c '^  Enter: back to sales$')"
+has "...and out cleanly" "SOURCE RC=0 HELD=" "$TUI_SCREEN"
+
+# Ctrl-C anywhere: the person's screen back.
+for _sm_at in card result reader; do
+    case "$_sm_at" in
+        card)   smenu "${SM_OPEN}\r${SM_CHOOSE}\x03" ;;
+        result) smenu "${SM_OPEN}\r${SM_CHOOSE}j\r${SM_BACK}\x03" ;;
+        reader) smenu "${SM_OPEN}\r${SM_CHOOSE}\r$(when 'PgUp/PgDn scroll')\x03" ;;
+    esac
+    has "Ctrl-C at the $_sm_at: the alternate screen is left" "=== alternate screen: entered 1 times, left ===" "$TUI_OUT"
+    check "...the person's screen back, the command ended" "BEFORE THE MENU|" "$(printf '%s\n' "$TUI_SCREEN" | sed -n '2,/^===/p' | grep -v '^===' | tr '\n' '|')"
+done
+
+# Remove from the list: its result, then Enter is back to the list.
+smenu "${SM_OPEN}\r${SM_CHOOSE}jjjjjj\r$(when 'Enter: back to Sources')\r${SM_OPEN}q"
+has "remove from the list: its result under its title" "▸ Remove it · sales" "$SM_TEXT"
+has "...then Enter is back to the list" "Enter: back to Sources" "$SM_TEXT"
+has "...and out cleanly" "SOURCE RC=0 HELD=" "$TUI_SCREEN"
+
+# exakit source <name>: q leaves at once; a removed source says so on the person's screen.
+smenu "${SM_CHOOSE}q" menu
+check "exakit source <name>: q leaves, the screen back" "BEFORE THE MENU|SOURCE RC=1 HELD=|" \
+    "$(printf '%s\n' "$TUI_SCREEN" | sed -n '2,/^===/p' | grep -v '^===' | tr '\n' '|')"
+smenu "${SM_CHOOSE}jjjjjj\r" menu
+has "...removed: the person's screen back, with what happened" "✓ sales removed" "$TUI_SCREEN"
+has "...and out" "SOURCE RC=0 HELD=" "$TUI_SCREEN"
+check "...the alternate screen taken once, left once" "1 1" "$(smcount '\x1b[?1049h') $(smcount '\x1b[?1049l')"
+
+# EXAKIT_NO_ALTSCREEN=1: one screen at a time still, without switching.
+EXAKIT_NO_ALTSCREEN=1 smenu "${SM_CHOOSE}q" menu
+check "EXAKIT_NO_ALTSCREEN=1: no switch to the alternate screen" "0 0" "$(smcount '\x1b[?1049h') $(smcount '\x1b[?1049l')"
+has "...the menu all the same" "What do you want to do?" "$SM_TEXT"
 
 printf '\n== exakit source catalog ==\n'
 jsonsrc /dev/null catalog
@@ -6543,7 +6910,9 @@ check "...its error and fix" "['a source named moved already exists (postgresql)
     "$(jone '[d["error"], d["remedy"]]')"
 OUT="$(printf 'moved' | eng field pg name 2>&1)"; RC=$?
 check "the terminal form refuses a connected name (exit 3), with the re-point command as the other fix" "3" "$RC"
-has "...named" "to point it at a new address instead: exakit connect postgresql --name moved --set <input>=<new value>" "$OUT"
+has "...named" "To point it at a new address instead, run exakit connect postgresql --name moved --set <input>=<new value>." "$OUT"
+OUT="$(printf 'moved' | eng field mysql name 2>&1)"; RC=$?
+check "...another connector's name: exit 3, in full sentences" "3 FAIL A source named moved already exists (postgresql). Choose another name, or remove it first with exakit source remove moved." "$RC $(printf '%s' "$OUT" | head -1)"
 
 # What a re-point does not change in place.
 run_secret "New-Pw-2" connect postgresql --name moved --set tls=require --secret-stdin

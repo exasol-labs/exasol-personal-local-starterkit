@@ -222,10 +222,13 @@ def plain_http(connector, values):
 class PlanError(Exception):
     """Input the plan refuses. remedy and command, when given, are the fix in
     words and the one exakit command that is the fix (--json carries them);
-    said is the FAIL line, the message unless the fix belongs in it."""
-    def __init__(self, message, code=2, choices=None, remedy=None, command=None, said=None):
+    said is the FAIL line, the message unless the fix belongs in it; names,
+    the names in it a terminal shows in green (a NAMES line after it)."""
+    def __init__(self, message, code=2, choices=None, remedy=None, command=None, said=None, names=None):
         super().__init__(message)
         self.code = code
+        # Source names and example names in said, for a terminal to colour.
+        self.names = list(names or [])
         self.choices = choices or []
         self.remedy = remedy
         self.command = command
@@ -319,6 +322,60 @@ def mongo_auth_source(uri):
     return None
 
 
+# One host of a MongoDB host list: a name or a bracketed IPv6 address, and a
+# port of digits only. "u:12" reads as one; "u:SECRETp" does not.
+_MONGO_HOST = re.compile(r"^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(:[0-9]{1,5})?$")
+
+
+def _mongo_authority_end(tail):
+    """Where the authority of a MongoDB URI (what follows ://) ends: at the
+    first /, ? or #, or at its end."""
+    found = [i for i in (tail.find("/"), tail.find("?"), tail.find("#")) if i >= 0]
+    return min(found) if found else len(tail)
+
+
+def _mongo_hosts_then_path(tail):
+    """The authority holds no @, reads as a host list (every port digits)
+    and is followed by a /: an @ after it is read as in the path, the
+    options or the fragment, not as the end of user:password@, so nothing is
+    cut there. A password shaped 7/... (u:7/pw#x@h) reads the same, and
+    check_value refuses every URI with an @ without quoting it (SEC-10)."""
+    end = _mongo_authority_end(tail)
+    authority = tail[:end]
+    return (end < len(tail) and tail[end] == "/" and "@" not in authority
+            and all(_MONGO_HOST.match(host) for host in authority.split(",")))
+
+
+def mongo_without_userinfo(uri):
+    """(the MongoDB URI without its user:password@, whether there was one):
+    mongodb+srv://<db_username>:<db_password>@cluster0.example.net/ becomes
+    mongodb+srv://cluster0.example.net/, its path and query kept. The userinfo
+    ends at the last @ before the query, so a password with an unencoded / or @
+    goes with it; one with an unencoded ? reads as userinfo when what comes
+    before its first @ is user:something, with no / and no port in it, the
+    rule paste.py reads a pasted string by. Nothing of what was cut is returned.
+    An authority that holds no @, reads as hosts and is followed by a / has
+    no userinfo: an @ in its path (a database my@db) is not cut at, so the
+    host typed is kept (FED-10), and check_value refuses the URI."""
+    text = str(uri)
+    scheme, sep, tail = text.partition("://")
+    if not sep:
+        return text, False
+    if _mongo_hosts_then_path(tail):
+        return text, False
+    found = [i for i in (tail.find("?"), tail.find("#")) if i >= 0]
+    cut = min(found) if found else len(tail)
+    at = tail.rfind("@", 0, cut)
+    if at < 0 and "@" in tail[cut:]:
+        head = tail[:tail.find("@")]
+        colon = head.find(":")
+        if colon >= 0 and "/" not in head and not tail[colon + 1:cut].isdigit():
+            at = tail.find("@")
+    if at < 0:
+        return text, False
+    return scheme + "://" + tail[at + 1:], True
+
+
 def check_value(spec, raw):
     """One input's value checked by its kind: (value, None), or (None, the problem).
 
@@ -351,7 +408,15 @@ def check_value(spec, raw):
         # Iceberg REST reference catalog and MinIO setups take one.
         return None, ("warehouse is the catalog's name (e.g. exakit_uc for Databricks, the catalog name for "
                       "Polaris), not a URL - the URL goes in catalog_url")
-    elif kind == "mongodb-uri" and "@" in raw.split("://", 1)[-1].split("/", 1)[0]:
+    elif kind == "mongodb-uri" and "@" in raw.split("://", 1)[-1]:
+        # Any @ after the scheme, not only one before the first /: a password
+        # with an unencoded / and ?, # or name= (u:7/pw#x@h, u:7/pw?a=b@h)
+        # reads as a host with a port and a path, the options or the fragment,
+        # and the pattern below would then quote the whole URI, password and
+        # all (SEC-10). The pattern takes no @ anywhere, so no URI it would
+        # take is refused here. An @ that really sits in an option's value or
+        # the fragment (?appName=me@x) gets this refusal too: never quoting a
+        # password matters more than the words for that URI.
         return None, ("the MongoDB URI carries credentials (user:password@): give the user with --set user=... "
                       "and the password on standard input, so the database keeps it hidden")
     elif kind in URL_KINDS:

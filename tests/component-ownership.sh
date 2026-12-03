@@ -559,4 +559,93 @@ check 'kit launcher ahead of the pin: reused, never downgraded' \
 check 'an installer that exakit update started: the update decides, the step reuses' \
     'rc=0 download=no version=2.4.0 same=yes owner=kit lifted=no' "$(_behind_run 2.4.0 kit yes stopped EXAKIT_CORE_RERUN=1)"
 
+# A USER'S OWN EXAPUMP TOO OLD FOR STEP 3 (0.3.2). exapump 0.9.1 and older
+# count a `?` in a comment or a string as a placeholder, and the preprocessor
+# framework's release.sql has both: Step 3 failed with "Not enough parameters
+# bound". Below components.exapump.min_version the installer updates the
+# user's exapump through its owner first. One it cannot update is left as it
+# is, and the kit installs and uses its own in EXAKIT_BIN_DIR. It is never
+# removed, never moved, and never becomes the kit's, and the uninstall leaves
+# it. Each case runs in its own sandbox; the download and its pinned digest
+# are stubs, so nothing reaches the network. Twin: the same checks in
+# component-ownership-ps.ps1.
+_FC_PY3="$(command -v python3)"
+_floor_case() { # _floor_case <version> <where> [unwritable|brew] -> sets $_fc (sandbox) and runs the installer step
+    _fc="$(mktemp -d)"
+    mkdir -p "$_fc/home/kit" "$_fc/home/kitbin" "$_fc/home/$2" "$_fc/bin"
+    ln -s "$_FC_PY3" "$_fc/bin/python3"
+    cat > "$_fc/home/$2/exapump" <<PUMP
+#!/bin/sh
+echo "exapump \$(cat "$_fc/pumpver")"
+PUMP
+    chmod +x "$_fc/home/$2/exapump"
+    _fc_pump="$_fc/home/$2/exapump"
+    echo "$1" > "$_fc/pumpver"
+    : > "$_fc/calls"
+    printf '#!/bin/sh\necho "exapump 0.14.2"\n' > "$_fc/release"
+    _fc_before="$(shasum -a 256 "$_fc_pump" | awk '{print $1}')"
+    if [ "${3:-}" = brew ]; then
+        printf '#!/bin/sh\ncase "$1" in --prefix) echo "%s/home" ;; list) exit 0 ;; *) echo "brew $*" >> "%s/calls"; echo 0.14.2 > "%s/pumpver" ;; esac\n' \
+            "$_fc" "$_fc" "$_fc" > "$_fc/bin/brew"
+        chmod +x "$_fc/bin/brew"
+    fi
+    [ "${3:-}" != unwritable ] || chmod 555 "$_fc/home/$2"
+    env -u EXAKIT_EXAPUMP_BIN -u EXAKIT_EXAPUMP_CONFIG_DIR HOME="$_fc/home" EXAKIT_HOME="$_fc/home/kit" EXAKIT_BIN_DIR="$_fc/home/kitbin" \
+        PATH="$_fc/bin:$_fc/home/$2:/usr/bin:/bin" FC="$_fc" \
+        EXAKIT_VERSION_POLICY=pinned EXAKIT_NO_UPDATE_NOTICE=1 EXAKIT_NO_FANCY=1 bash -c '
+. "'"$ROOT"'/setup/lib/common.sh"
+. "'"$ROOT"'/setup/lib/detect.sh"
+. "'"$ROOT"'/setup/lib/exapump.sh"
+info(){ printf "info: %s\n" "$*"; }; ok(){ printf "ok: %s\n" "$*"; }; warn(){ printf "warn: %s\n" "$*"; }
+info_step(){ :; }; ok_step(){ :; }; ensure_path_hint(){ :; }; ui_spin_begin(){ :; }; ui_spin_end(){ :; }
+EXAKIT_EXAPUMP_VERSION=0.14.2
+exapump_expected_sha256() { sha256_of "$FC/release"; }
+fetch() { echo "download $1" >> "$FC/calls"; cp "$FC/release" "$2"; }
+printf "{}\n" > "$EXAKIT_MANIFEST"
+exapump_install || echo "rc=1"
+echo "cli=$(exapump_cli)"
+echo "owner=$(exakit_component_ownership exapump)"
+echo "path=$(manifest_get components.exapump.path)"
+echo "version=$(manifest_get components.exapump.version)"
+# The uninstall, as in the fixture above: only what the kit owns goes.
+exakit_marketplace_installed_addons(){ :; }; exakit_marketplace_addons(){ :; }; exakit_service_ids(){ :; }
+exakit_mcp_operation(){ :; }; _exakit_remove_installed_skills(){ :; }; exakit_remove_readonly_allowlist(){ :; }
+personal_teardown(){ :; }
+exakit_uninstall_run 0 >/dev/null 2>&1 || true
+' > "$_fc/out" 2>&1
+    chmod 755 "$_fc/home/$2"
+}
+_fc_get() { sed -n "s/^$1=//p" "$_fc/out" | head -n 1; }
+_fc_said() { grep -cF "$1" "$_fc/out"; }
+_fc_sha() { [ -f "$1" ] && shasum -a 256 "$1" | awk '{print $1}' || echo gone; }
+
+_floor_case 0.9.1 .local/bin
+check 'old user exapump in a folder they can write to: updated where it is, before the kit uses it' \
+    "$_fc_pump|user|$_fc_pump|0.14.2" "$(_fc_get cli)|$(_fc_get owner)|$(_fc_get path)|$(_fc_get version)"
+check '...with the verified release, the kit installs nothing of its own' \
+    "$(shasum -a 256 "$_fc/release" | awk '{print $1}')|no" "$(_fc_sha "$_fc_pump")|$([ -e "$_fc/home/kitbin/exapump" ] && echo yes || echo no)"
+check '...and says why' 1 "$(_fc_said "info: Your exapump 0.9.1 is older than 0.9.2, which the kit needs, so the kit updates it with the kit's verified download.")"
+check '...the uninstall leaves it' yes "$([ -x "$_fc_pump" ] && echo yes || echo no)"
+rm -rf "${_fc:?}"
+
+_floor_case 0.9.1 brewbin brew
+check 'old Homebrew exapump: brew upgrade exapump before the kit uses it' "brew upgrade exapump|$_fc_pump|user" \
+    "$(grep '^brew' "$_fc/calls")|$(_fc_get cli)|$(_fc_get owner)"
+rm -rf "${_fc:?}"
+
+if [ "$(id -u)" != 0 ]; then
+    _floor_case 0.9.1 locked unwritable
+    check 'old user exapump the kit cannot update: the kit installs its own and uses that' \
+        "$_fc/home/kitbin/exapump|kit|$_fc/home/kitbin/exapump" "$(_fc_get cli)|$(_fc_get owner)|$(_fc_get path)"
+    check '...the user'"'"'s file is untouched, and the uninstall leaves it' "$_fc_before" "$(_fc_sha "$_fc_pump")"
+    check '...one line says so' 1 "$(_fc_said 'info: Your exapump 0.9.1 is older than 0.9.2, which the kit needs. The kit uses its own exapump instead and leaves yours as it is.')"
+    check '...and the uninstall removes the kit'"'"'s own copy' no "$([ -e "$_fc/home/kitbin/exapump" ] && echo yes || echo no)"
+    rm -rf "${_fc:?}"
+fi
+
+_floor_case 0.9.2 .local/bin
+check 'a user exapump at the floor is used as it is: nothing runs, nothing downloads' \
+    "$_fc_pump|user|0.9.2||$_fc_before" "$(_fc_get cli)|$(_fc_get owner)|$(_fc_get version)|$(cat "$_fc/calls")|$(_fc_sha "$_fc_pump")"
+rm -rf "${_fc:?}"
+
 printf '%s ownership checks passed\n' "$PASS"

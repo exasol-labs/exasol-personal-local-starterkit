@@ -175,7 +175,7 @@
       "parameters": [
         {
           "name": "<component>...",
-          "description": "Update only these kit-owned components or add-ons, each once and in any order. A uv or pyexasol the kit did not install is updated through its own tool, and other user-owned components are kept. An add-on that is not installed is not updated: install it with exakit marketplace <id>.",
+          "description": "Update only these kit-owned components or add-ons, each once and in any order. A uv, pyexasol or exapump the kit did not install is updated through its own tool, and other user-owned components are kept. An add-on that is not installed is not updated: install it with exakit marketplace <id>.",
           "default": "all",
           "required": false
         },

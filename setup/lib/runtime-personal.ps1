@@ -1408,6 +1408,30 @@ function Update-PersonalBehindLauncher {
 function Get-PersonalLauncherDownload {
     param([Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$TmpDir)
     $script:ExakitActiveLabel = "Downloading Exasol launcher v$version"
+    # Every spinner of this download says these words, then the phase: the
+    # size, total and speed while it arrives, "verifying checksum", "extracting"
+    # (Start-ExakitSpinnerLive). Each spinner clears its line when it stops, so
+    # none of it stays on screen. Twin of personal_launcher_download.
+    Start-ExakitSpinnerLive $script:ExakitActiveLabel
+    try {
+        return (Get-PersonalLauncherDownloadPhases -Version $Version -TmpDir $TmpDir)
+    } finally {
+        Stop-ExakitSpinnerLive
+    }
+}
+
+# Get-PersonalLauncherHash <file> - its SHA-256 under the spinner, which says
+# "verifying checksum"; the line is cleared before anything is said about it.
+# Twin of _pld_hash.
+function Get-PersonalLauncherHash {
+    param([Parameter(Mandatory)][string]$Path)
+    Set-ExakitSpinnerLiveSay "verifying checksum"
+    Start-ExakitSpinner $script:ExakitActiveLabel
+    try { return (Get-ExakitSha256 -Path $Path) } finally { Stop-ExakitSpinner }
+}
+
+function Get-PersonalLauncherDownloadPhases {
+    param([Parameter(Mandatory)][string]$Version, [Parameter(Mandatory)][string]$TmpDir)
     $source = Get-PersonalS3Source -Version $version
     $binaryPath = Join-Path $tmpDir "exasol.exe"
     $verifiedS3 = $false
@@ -1415,10 +1439,10 @@ function Get-PersonalLauncherDownload {
         Info "Exasol S3 skipped (EXAKIT_PERSONAL_S3=0); using the verified GitHub release"
     } elseif ($source) {
         Info "Downloading Exasol launcher v$version from Exasol S3"
-        if (Get-ExakitFile -Url $source.Url -Dest $binaryPath -Soft) {
+        if (Get-ExakitFileLive -Url $source.Url -Dest $binaryPath -Soft) {
             $actual = $null
             try {
-                $actual = Get-ExakitSha256 -Path $binaryPath
+                $actual = Get-PersonalLauncherHash -Path $binaryPath
             } catch {
                 Warn2 "Could not check the launcher from Exasol's server, so it was discarded; getting it from the verified GitHub release instead."
                 Write-ExakitLog "WARN" "S3 launcher hashing failed: $_"
@@ -1438,6 +1462,7 @@ function Get-PersonalLauncherDownload {
         } else {
             Warn2 "Could not download the launcher from Exasol's server; getting the same version from the verified GitHub release instead."
         }
+        Set-ExakitSpinnerLiveSay ""
     } else {
         Info "Launcher v$version is not the version versions.json pins for Exasol's server; using the verified GitHub release"
     }
@@ -1447,8 +1472,13 @@ function Get-PersonalLauncherDownload {
         $asset = "exasol-personal_Windows_x86_64.zip"
         $base = "https://github.com/$($script:PersonalRepo)/releases/download/v$version"
         Info "Downloading Exasol launcher v$version ($asset)"
-        Get-ExakitFile -Url "$base/$asset" -Dest (Join-Path $tmpDir $asset)
-        Get-ExakitFile -Url "$base/exasol-personal_${version}_checksums.txt" -Dest (Join-Path $tmpDir "checksums.txt")
+        Get-ExakitFileLive -Url "$base/$asset" -Dest (Join-Path $tmpDir $asset)
+        # The checksums file is part of the check: its few bytes arrive under
+        # "verifying checksum".
+        Set-ExakitSpinnerLiveSay "verifying checksum"
+        Start-ExakitSpinner $script:ExakitActiveLabel
+        try { Get-ExakitFile -Url "$base/exasol-personal_${version}_checksums.txt" -Dest (Join-Path $tmpDir "checksums.txt") }
+        finally { Stop-ExakitSpinner }
 
         # The GitHub checksum is for the ZIP, never the S3 executable.
         $expected = $null
@@ -1461,12 +1491,19 @@ function Get-PersonalLauncherDownload {
         if (-not $expected) {
             Fail "The release's checksums file does not name $asset; refusing to install an unverified launcher."
         }
-        Test-ExakitSha256 -Path (Join-Path $tmpDir $asset) -Expected $expected
+        # Hashed once, under the spinner; a match says what Test-ExakitSha256
+        # says, and a mismatch is left to it, so its words are the ones printed.
+        $assetSum = Get-PersonalLauncherHash -Path (Join-Path $tmpDir $asset)
+        if ($assetSum -eq $expected) { Ok "Checksum verified: $asset" }
+        else { Test-ExakitSha256 -Path (Join-Path $tmpDir $asset) -Expected $expected }
 
         # Into a folder of its own: the search below must never be able to
         # pick a discarded S3 candidate that a scanner kept locked.
         $releaseDir = Join-Path $tmpDir "release"
-        Expand-Archive -Path (Join-Path $tmpDir $asset) -DestinationPath $releaseDir -Force
+        Set-ExakitSpinnerLiveSay "extracting"
+        Start-ExakitSpinner $script:ExakitActiveLabel
+        try { Expand-Archive -Path (Join-Path $tmpDir $asset) -DestinationPath $releaseDir -Force }
+        finally { Stop-ExakitSpinner }
         $extracted = Get-ChildItem -Path $releaseDir -Filter "exasol.exe" -Recurse | Select-Object -First 1
         if (-not $extracted) {
             Fail "The launcher archive did not contain exasol.exe - the download looks wrong. Re-run the installer."
@@ -3270,6 +3307,8 @@ function Read-PersonalDatabaseChoice {
     }
     for ($try = 1; $try -le 5; $try++) {
         Write-Host "    Choose 1-$total [1]: " -NoNewline
+        # Keys typed before the question are dropped (Clear-ExakitKeyBuffer).
+        Clear-ExakitKeyBuffer
         $raw = ("" + (Read-Host)) -replace '\s', ''
         if (-not $raw) { return $null }
         # AS A NUMBER, as the sh twin reads it: 01 is 1, 02 is 2. All zeros,

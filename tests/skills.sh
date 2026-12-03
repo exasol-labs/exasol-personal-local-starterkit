@@ -170,10 +170,10 @@ for _up in exasol-dash exasol-semantic-analyst exasol-semantic-modeler; do
     _hdr="$(awk 'NR>1 && /^---$/ {f=1; next} f && /^#/ {exit} f' "$ROOT/skills/$_up/SKILL.md")"
     has "$_up: its kit note sits in the quoted header" "> On this kit, " "$_hdr"
 done
-has "the exasol-dash note: preprocessor_active false is a false report here" \
-    'so that report is false on this kit' "$(sed -n '1,12p' "$ROOT/skills/exasol-dash/SKILL.md")"
+has "the exasol-dash note: never set the preprocessor on a profile" \
+    'Never give a Dash Server profile `session_init_sql`' "$(sed -n '1,12p' "$ROOT/skills/exasol-dash/SKILL.md")"
 for _f in exasol-dash/SKILL.md dash-server/SKILL.md; do
-    has "$_f: names the upstream Dash Server issue" "exasol-labs/dash-server/issues/6" "$(cat "$ROOT/skills/$_f")"
+    has "$_f: the database-wide framework is named" "set database-wide" "$(cat "$ROOT/skills/$_f")"
 done
 has "the semantic notes: skip the session setup" 'skip repeating it after a reconnect' \
     "$(sed -n '1,12p' "$ROOT/skills/exasol-semantic-analyst/SKILL.md")"

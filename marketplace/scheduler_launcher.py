@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
 import signal
@@ -12,6 +13,11 @@ import sys
 import time
 import urllib.parse
 from pathlib import Path
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 import kit_telemetry
 import kit_tls
@@ -79,6 +85,68 @@ def reachable(address: tuple[str, int]) -> bool:
             return True
     except OSError:
         return False
+
+
+# ONE SUPERVISOR PER HOME. Two engines on one task table run every task twice (issue #65: on macOS the marketplace
+# install started one through validate and launchd started another from the login entry it had just loaded). Every
+# start path runs this file (the launchd agent, the systemd user unit, the Windows Startup entry, exakit start, a run
+# by hand), so the guard is here: an exclusive, non-blocking OS lock on LOCK_NAME in the add-on's home, held for the
+# supervisor's whole life. flock on macOS and Linux, msvcrt.locking on Windows. The OS drops it when the process
+# ends, however it ends, so it never goes stale the way a pidfile can. The descriptor is not inheritable, so an
+# engine the supervisor started never holds it: once the supervisor is gone, a new one starts.
+# A copy that finds the lock held waits up to LOCK_WAIT seconds first, for a supervisor that is shutting down (a stop
+# followed by a start, launchctl unload then load), and then says so and exits 0. Exit code 0 is success to launchd
+# (the kit's agent has no KeepAlive) and to systemd (Restart=on-failure), so neither starts it again.
+# Only the errors that mean "another process holds it" count as held: EWOULDBLOCK/EAGAIN (flock), EACCES (some lock
+# implementations), EDEADLK/EDEADLOCK (msvcrt.locking on Windows says a held region so). Any other error (ENOLCK on an
+# NFS home without lockd, ENOSYS or EOPNOTSUPP on a FUSE file system) means the lock cannot be had at all: the
+# supervisor runs without the guard, said in the add-on's log only, rather than never running and saying it does.
+LOCK_NAME = "exasol-scheduler.lock"
+LOCK_WAIT = 10
+LOCK_HELD = frozenset(code for code in (errno.EWOULDBLOCK, errno.EAGAIN, errno.EACCES, errno.EDEADLK,
+                                        getattr(errno, "EDEADLOCK", errno.EDEADLK)))
+UNGUARDED = -1
+
+
+def single_instance(home: Path, wait: float = 0) -> int | None:
+    """The lock file's descriptor, holding the exclusive lock, or None when another supervisor still held it after
+    `wait` seconds, or UNGUARDED when this file system cannot lock at all (LOCK_HELD). Keep it open for as long as
+    this supervisor runs (release() lets it go)."""
+    fd = os.open(home / LOCK_NAME, os.O_RDWR | os.O_CREAT, 0o600)
+    os.set_inheritable(fd, False)
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            if os.name == "nt":
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except OSError as error:
+            if error.errno not in LOCK_HELD:
+                os.close(fd)
+                # The supervisor's output is the add-on's log (every start path sends it there), never the terminal.
+                print(f"exasol-scheduler: {home / LOCK_NAME} cannot be locked here "
+                      f"({errno.errorcode.get(error.errno, error.errno)}: {error.strerror}); "
+                      "running without the one-supervisor guard", file=sys.stderr)
+                return UNGUARDED
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                return None
+            time.sleep(0.5)
+
+
+def release(fd: int) -> None:
+    if fd == UNGUARDED:
+        return
+    try:
+        if os.name == "nt":
+            os.lseek(fd, 0, os.SEEK_SET)
+            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    os.close(fd)
 
 
 class Supervisor:
@@ -165,6 +233,19 @@ def main() -> int:
     parser.add_argument("manifest", type=Path)
     parser.add_argument("credential", type=Path)
     args = parser.parse_args()
+    args.home.mkdir(parents=True, exist_ok=True)
+    lock = single_instance(args.home, LOCK_WAIT)
+    if lock is None:
+        print("exasol-scheduler is already running, so this copy exits and starts no second engine.")
+        return 0
+    try:
+        return supervise(args)
+    finally:
+        release(lock)
+
+
+def supervise(args: argparse.Namespace) -> int:
+    """Everything after the lock (ONE SUPERVISOR PER HOME): the engine's environment, then the supervisor."""
     doc = json.loads(args.manifest.read_text(encoding="utf-8"))
     dsn = str(doc.get("runtime", {}).get("dsn", "127.0.0.1:8563"))
     host, _, port_text = dsn.partition(":")
@@ -183,7 +264,6 @@ def main() -> int:
             return 1
     if env.get("EXA_DSN"):
         env["EXA_DSN"] = dsn_with_password(env["EXA_DSN"], env["EXA_PASSWORD"])
-    args.home.mkdir(parents=True, exist_ok=True)
     # A marker an earlier kit's supervisor left when it gave up: this one never gives up, so it goes.
     (args.home / "gave-up").unlink(missing_ok=True)
     (args.home / RESTARTING).unlink(missing_ok=True)    # one a supervisor killed outright (taskkill /F) left behind

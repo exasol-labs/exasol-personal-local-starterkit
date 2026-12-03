@@ -41,37 +41,19 @@ _exakit_uninstall_component() { printf 'WOULD-REMOVE: %s\n' "\$1"; }
 exakit_uninstall_menu
 EOF
 
-# script(1) comes in two incompatible flavours: BSD/macOS takes the command as
-# ARGUMENTS after the typescript file, util-linux takes it after -c. Written the
-# BSD way only, this ran on a developer's macOS and nowhere else -- which went
-# unnoticed for as long as the suite itself was not in CI. The same detection
-# tests/versions-manifest.sh already carries, for the same reason.
-#
-# stdin must be /dev/null for the probe: macOS script(1) refuses to start when
-# its stdin is a socket, which is what a CI or agent shell hands it.
-PTY_KIND="none"
-if command -v script >/dev/null 2>&1; then
-    if script -q /dev/null /bin/echo probe </dev/null >/dev/null 2>&1; then
-        PTY_KIND="bsd"
-    elif script -q -c "/bin/echo probe" /dev/null </dev/null >/dev/null 2>&1; then
-        PTY_KIND="util-linux"
-    fi
-fi
-# in_pty <script-file> — run it on a pty, whichever flavour is present.
-in_pty() {
-    case "$PTY_KIND" in
-        bsd)        script -q /dev/null bash "$1" 2>&1 ;;
-        util-linux) script -q -c "bash $1" /dev/null 2>&1 ;;
-        *)          printf '' ;;
-    esac
-}
-
-# run <keystrokes> -> what the menu did, escape codes stripped
+# run <menu keys> [typed answer] -> what the menu did, escape codes stripped.
+# On a pty (tests/lib/tty-replay.py), and each answer goes in only once its
+# question is on screen (the replay's waits): a question drops whatever was
+# typed before it appeared, so keys pushed in ahead of the menu, as a pipe into
+# script(1) did, would never reach it. python escapes: '\033[B' is Down.
 run() {
+    _run_keys="\x02Enter to confirm\x03$1"
+    [ -z "${2:-}" ] || _run_keys="$_run_keys\x02anything else cancels\x03$2"
+    rm -f "$WORK/raw"
+    TTY_REPLAY_RAW="$WORK/raw" python3 "$ROOT/tests/lib/tty-replay.py" "$WORK/menu.sh" "$ROOT" "" "$_run_keys" >/dev/null 2>&1
     # tr -d '\r': a pty ends every line with CR, which is invisible in output and
     # makes a string compare fail against text that prints identically.
-    printf '%b' "$1" | in_pty "$WORK/menu.sh" \
-        | sed 's/\x1b\[[0-9;]*[A-Za-z]//g' | tr -d '\r'
+    tr -d '\r' < "$WORK/raw" 2>/dev/null
 }
 removed() { printf '%s\n' "$1" | sed -n 's/^WOULD-REMOVE: //p' | sort | tr '\n' ' ' | sed 's/ $//'; }
 
@@ -80,7 +62,7 @@ DOWN='\033[B'
 
 # 1. The sweep removes every add-on, and NOTHING else. The database is the whole
 #    point of the row: a reader picked it because their data must survive.
-out="$(run "${DOWN} \nUNINSTALL\n")"
+out="$(run "${DOWN} \r" "UNINSTALL\r")"
 got="$(removed "$out")"
 if [ "$got" = "dash-server exasol-vscode json-tables" ]; then
     pass "Add-ons only removes exactly the add-ons"
@@ -112,7 +94,7 @@ case "$out" in
 esac
 
 # 4. EVERYTHING is untouched by all this: still one pick that covers the lot.
-out_all="$(run "${DOWN}${DOWN}${DOWN}${DOWN}${DOWN} \nUNINSTALL\n")"
+out_all="$(run "${DOWN}${DOWN}${DOWN}${DOWN}${DOWN} \r" "UNINSTALL\r")"
 if [ "$(removed "$out_all")" = "everything" ]; then
     pass "EVERYTHING still routes to the full uninstall"
 else
@@ -121,7 +103,7 @@ fi
 
 # 5. A single add-on on its own still works - the sweep is an addition, not a
 #    replacement for picking one.
-out_one="$(run "${DOWN}${DOWN} \nUNINSTALL\n")"
+out_one="$(run "${DOWN}${DOWN} \r" "UNINSTALL\r")"
 if [ "$(removed "$out_one")" = "dash-server" ]; then
     pass "a single add-on can still be picked alone"
 else
@@ -129,7 +111,7 @@ else
 fi
 
 # 6. Skip is still the pre-selected default: Enter alone removes nothing.
-out_skip="$(run "\nUNINSTALL\n")"
+out_skip="$(run "\r")"
 if [ -z "$(removed "$out_skip")" ]; then
     pass "Enter alone removes nothing"
 else

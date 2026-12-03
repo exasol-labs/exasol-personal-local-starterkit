@@ -223,6 +223,8 @@ function Read-ExakitPersonaQuestion {
                 if ($python) { & $python $launcher $root warm | Out-Null }
                 else { & (Install-ExakitUv) run --no-project --python $script:ManagedPythonVersion python $launcher $root warm | Out-Null }
             } finally { Stop-ExakitSpinner }
+            # Only keys pressed once the picker is up answer it (Clear-ExakitKeyBuffer).
+            Clear-ExakitKeyBuffer
             if ($python) {
                 & $python $launcher $root persona --out $resultPath --recorded ("" + (Get-ExakitManifestValue 'persona.id'))
             } else {

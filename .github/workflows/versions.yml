@@ -1166,6 +1166,9 @@ jobs:
       # The sources lock keeps a second exakit connect out for as long as the first holds it, on Windows too (AGT-04).
       - run: python3 tests/test_vs_sources_lock.py
         if: matrix.group == 'suites-13'
+      # A source's name: a letter or digit first, a typed one made valid, a --name that is not one refused with the fix.
+      - run: python3 tests/test_vs_source_name.py
+        if: matrix.group == 'suites-13'
       # What CI runs when a version or a Federation pin changes, and the report a bump branch carries.
       - run: python3 tests/test_bump_checks.py
         if: matrix.group == 'suites-13'
@@ -1215,6 +1218,11 @@ jobs:
       # install).
       - run: bash tests/addon-questions.sh
         if: matrix.group == 'suites-13'
+      # Keys typed while a step works are neither echoed nor kept, every
+      # question drops what was typed before it, and the terminal comes back
+      # on every exit (fake stty, static twin checks, and a real pty).
+      - run: bash tests/input-hold.sh
+        if: matrix.group == 'suites-1'
       # The add-ons table's activity line: off by default, and directly above
       # the add-on it belongs to when UI_TABLE_ACTIVITY=1 asks for it.
       - run: bash tests/addon-activity.sh

@@ -134,8 +134,12 @@ exakit_persona_question() {
             ui_spin_begin "Opening the question"
             run_python_any "$_epq_root/marketplace/launch.py" "$_epq_root" warm || true
             ui_spin_end
+            # Only keys pressed once the picker is up answer it; it owns the
+            # terminal while it runs (_ui_input_pause).
+            command -v _ui_input_pause >/dev/null 2>&1 && _ui_input_pause
             if run_python_any "$_epq_root/marketplace/launch.py" "$_epq_root" persona \
                 --out "$_epq_result" --recorded "$(manifest_get persona.id 2>/dev/null || true)"; then
+                command -v _ui_input_resume >/dev/null 2>&1 && _ui_input_resume
                 EXAKIT_PERSONA="$(run_python_any - "$_epq_result" <<'PY'
 import json, sys
 print(','.join(json.load(open(sys.argv[1], encoding='utf-8'))['selected']))
@@ -146,6 +150,7 @@ PY
                 return 0
             else
                 _epq_ui_rc=$?
+                command -v _ui_input_resume >/dev/null 2>&1 && _ui_input_resume
                 rm -f "$_epq_result"
                 [ "$_epq_ui_rc" -eq 10 ] && { EXAKIT_PERSONA=""; export EXAKIT_PERSONA; return 0; }
                 warn "The Textual persona picker did not start; using the kit's checkbox menu."

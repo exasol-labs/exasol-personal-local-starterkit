@@ -29,7 +29,7 @@
     },
     {
       "repo": "exasol-labs/dash-server",
-      "ref": "v0.2.1",
+      "ref": "v0.3.1",
       "follows": "components.dash-server.version",
       "why": "dash-server's own guide to writing dashboards; it has no frontmatter, so the kit gives it one.",
       "skills": [
@@ -39,7 +39,7 @@
           "entry": "exasol_dash_skill.md",
           "files": ["pyexasol_skill.md"],
           "addon": "dash-server",
-          "kit_note": "On this kit, Semantic SQL is already on in every Dash Server session: its login, the read-only MCP user, gets the Semantic Views module through the kit's SQL preprocessor framework. Never give a Dash Server profile `session_init_sql` that sets `SQL_PREPROCESSOR_SCRIPT` or runs `ENABLE_SEMANTIC_SQL()`, even when `exasol_profile_validate` shows `preprocessor_active: false` or the SQL smoke check or a guidance step asks for it. Dash Server 0.2.1 only recognises the name `SEMANTIC_ADMIN.SEMANTIC_PREPROCESSOR`, not the framework (`PREPROC_RT.MASTER` or `PREPROC_RT.P_<hash>`), so that report is false on this kit. Following it would switch off JSON Tables and every other module for every dashboard on the profile. If a dashboard on a published semantic model fails its build preflight for this reason, tell the user it is a known Dash Server limitation on this kit (https://github.com/exasol-labs/dash-server/issues/6). Do not switch the preprocessor, and do not rewrite the queries over the raw tables.",
+          "kit_note": "On this kit, Semantic SQL is already on in every Dash Server session: its login, the read-only MCP user, gets the Semantic Views module through the kit's SQL preprocessor framework, which is set database-wide. Never give a Dash Server profile `session_init_sql` that sets `SQL_PREPROCESSOR_SCRIPT` or runs `ENABLE_SEMANTIC_SQL()`: it would replace the framework in every session of the profile and switch off JSON Tables and every other module for every dashboard on it. When `exasol_profile_validate` says Semantic SQL cannot reach a model, send the user to the kit (`exakit status`) instead of changing the session.",
           "description": "Exasol's own guide (from the dash-server repository) to writing the Dash app itself for a dashboard hosted on dash-server — layout, callbacks, the queries behind each figure, and patching or reviewing an existing app. Use it with the dash-server skill, which covers installing, starting and registering the server."
         }
       ]

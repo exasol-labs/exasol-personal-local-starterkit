@@ -528,5 +528,88 @@ check "a spinner under the bar only sets its words (no second animator)" \
 has "Windows has the same bar" 'function Start-ExakitStepBar' "$(cat "$ROOT/setup/lib/ui.ps1")"
 has "...and a spinner under it only sets its words" 'if ($script:UiBarActive) { Set-ExakitStepBarSub $Label; $script:UiSpinNested++; return }' "$(cat "$ROOT/setup/lib/ui.ps1")"
 
+printf '\n== the bar is two lines: count and name, then the bar and the time at a fixed column; the detail under the name ==\n'
+# _ui_bar_layout is the whole first line but its time, and where the second line
+# starts and stops; plain markers stand in for the palette. The name may be cut
+# with "…", so the columns are counted in a UTF-8 locale (put back after).
+_bar_lc_all="${LC_ALL-unset}"; _bar_lang="${LANG-unset}"
+. "$ROOT/tests/lib/utf8-locale.sh"
+_barlay() { # _barlay <cols> <title> [done] -> line1|dind-len|dmax|tcol
+    ( . "$ROOT/setup/lib/ui.sh" >/dev/null 2>&1; . "$ROOT/setup/lib/common.sh" >/dev/null 2>&1
+      UI_ACCENT=''; UI_DIM=''; UI_RESET=''; UI_BAR_FULL='#'; UI_BAR_EMPTY='.'
+      _ui_bar_layout '    ' "${3:-1}" 3 "$2" "$1"
+      printf '%s|%s|%s|%s' "$_UI_BAR_LINE1" "${#_UI_BAR_DIND}" "$_UI_BAR_DMAX" "$_UI_BAR_TCOL" )
+}
+_bl="$(_barlay 100 "SQL Preprocessor")"
+check "100 columns: count and name lead, the bar ends one short of the time column" \
+    "    2/3  SQL Preprocessor                   ######.............. |9|90|65" "$_bl"
+_bs="$(_barlay 100 "Data Loader" 0)"; _bL="$(_barlay 100 "A much longer item name that goes on and on" 0)"
+_bs1="${_bs%%|*}"; _bL1="${_bL%%|*}"
+check "...a short and a long name put the bar at the same column" "$(( ${#_bs1} - 21 ))" "$(( ${#_bL1} - 21 ))"
+check "...the bar starts at column 44" "44" "$(( ${#_bs1} - 21 ))"
+check "...a long name is cut with an ellipsis, two columns short of the bar" \
+    "    1/3  A much longer item name that goe…  " "${_bL1%%[#.]*}"
+_b200="$(_barlay 200 "SQL Preprocessor")"
+check "200 columns: the same first line (the time column does not follow the width)" "${_bl%%|*}" "${_b200%%|*}"
+check "...and the detail may use the width" "190|65" "$(printf '%s' "$_b200" | cut -d'|' -f3,4)"
+_b60="$(_barlay 60 "SQL Preprocessor")"
+check "60 columns: the time column moves in to fit, bar still twenty cells" \
+    "    2/3  SQL Preprocessor      ######.............. |9|50|52" "$_b60"
+_b40="$(_barlay 40 "SQL Preprocessor")"
+check "40 columns: the bar gives up cells so the name keeps eight" \
+    "    2/3  SQL Pre…  ###......... |9|30|32" "$_b40"
+# The longest frame: the line, "(999s)", and one column left unwritten.
+for _c in 40 60 80 100 200; do
+    _l="$(_barlay "$_c" "A much longer item name that goes on and on")"; _l="${_l%%|*}(999s)"
+    check "$_c columns: the first line never reaches the last column" "yes" "$([ "${#_l}" -le $(( _c - 1 )) ] && echo yes || echo "no (${#_l})")"
+done
+
+# The detail: what the item says, its first letter lowered, cut to the width
+# the second line has, so it never wraps.
+_bd="$( . "$ROOT/setup/lib/ui.sh" >/dev/null 2>&1; . "$ROOT/setup/lib/common.sh" >/dev/null 2>&1
+    _UI_BAR_FILE="$WORK/bar2.txt"; _UI_BAR_TITLE="SQL Preprocessor"; _UI_BAR_DMAX=20
+    _ui_bar_say "Downloading and verifying the checksum"; cat "$_UI_BAR_FILE"
+    _ui_bar_say "Short"; cat "$_UI_BAR_FILE" )"
+check "the detail is cut with an ellipsis to the second line's width" "downloading and ver…|short" "$(printf '%s' "$_bd" | tr '\n' '|' | sed 's/|$//')"
+
+# One frame: both lines, each cleared to its end, and the cursor back on the
+# first (no frame ends a row lower than it began).
+_bf="$( . "$ROOT/setup/lib/ui.sh" >/dev/null 2>&1; UI_DIM='<d>'; UI_RESET='</d>'
+    _ui_bar_frame "LINE1 " "         " "verifying" 3 | od -An -c | tr -s ' \n' ' ' )"
+check "a frame is two lines and ends back on the first" \
+    " \r L I N E 1 < d > ( 3 s ) < / d > 033 [ K \n \r < d > v e r i f y i n g < / d > 033 [ K 033 [ 1 A \r " \
+    "$(printf '%s' "$_bf" | sed 's/            / /g; s/   */ /g')"
+
+# The tick lines up with the bar's time column; with no bar drawn (plain mode)
+# it keeps its own padding.
+_btick() { # _btick <tcol or empty> -> the tick line for "Data Loader"
+    ( . "$ROOT/setup/lib/ui.sh" >/dev/null 2>&1; . "$ROOT/setup/lib/common.sh" >/dev/null 2>&1
+      UI_FANCY=0; UI_OK=''; UI_RESET=''; UI_DIM=''; UI_TICK='+'
+      EXAKIT_ITEM_TOTAL=3; EXAKIT_ITEM_DONE=0
+      exakit_item_begin "Data Loader"; _UI_BAR_TCOL="$1"; exakit_item_end 0 )
+}
+_tcol() { _tc="${1%%(*}"; printf '%s' "${#_tc}"; }   # the column the time starts in
+check "the tick's time is in the bar's time column (65)" "65" "$(_tcol "$(_btick 65)")"
+check "...and in a 60-column terminal's (52)" "52" "$(_tcol "$(_btick 52)")"
+_bt="$(_btick '')"
+check "no bar drawn (plain mode): the tick keeps its 38-column padding" "    + Data Loader                            (0s)" "$_bt"
+lacks "...and says it with no cursor movement" $'\033' "$_bt"
+
+# Plain mode, or not a terminal: ui_bar_begin draws nothing and starts nothing.
+_bp="$( . "$ROOT/setup/lib/ui.sh" >/dev/null 2>&1; . "$ROOT/setup/lib/common.sh" >/dev/null 2>&1
+    UI_FANCY=0; ui_bar_begin 0 3 "Data Loader"; printf 'file=%s;pid=%s;tcol=%s' "${_UI_BAR_FILE:-none}" "${_UI_SPIN_PID:-none}" "${_UI_BAR_TCOL:-none}"
+    UI_FANCY=1; ui_bar_begin 0 3 "Data Loader"; printf ';notty-file=%s;pid=%s' "${_UI_BAR_FILE:-none}" "${_UI_SPIN_PID:-none}" )"
+check "plain mode and no terminal draw no bar" "file=none;pid=none;tcol=none;notty-file=none;pid=none" "$_bp"
+
+# Clearing: the bar's stop, a question asked under it and a warning printed
+# beside it clear to the end of the screen (both lines), a spinner's its line.
+has "the bar's stop clears both of its lines" "printf '\\r\\033[J\\033[?25h'" "$(sed -n '/^_ui_step_stop_spinner()/,/^}/p' "$ROOT/setup/lib/ui.sh")"
+has "...a question asked under it too" "_ulr_clr='\\033[J'" "$(sed -n '/^ui_line_release()/,/^}/p' "$ROOT/setup/lib/ui.sh")"
+check "...and a warning or an error printed beside it" "2" "$(grep -c "_UI_BAR_FILE:-}\" \] && \[ -t 1 \] && printf '\\\\r\\\\033\[J'" "$ROOT/setup/lib/common.sh")"
+has "Windows lays the bar out the same way" 'function Get-ExakitStepBarLayout' "$(cat "$ROOT/setup/lib/ui.ps1")"
+has "...and its stop clears both lines" 'if ($script:UiSpinFlag.Rows -eq 2) { $clr = "[J" }' "$(cat "$ROOT/setup/lib/ui.ps1")"
+if [ "$_bar_lc_all" = unset ]; then unset LC_ALL; else LC_ALL="$_bar_lc_all"; fi
+if [ "$_bar_lang" = unset ]; then unset LANG; else LANG="$_bar_lang"; fi
+
 printf '\n%d passed, %d failed\n' "$PASS" "$FAIL"
 [ "$FAIL" -eq 0 ]

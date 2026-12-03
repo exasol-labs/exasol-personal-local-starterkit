@@ -30,6 +30,8 @@ if ! command -v ui_spin_begin >/dev/null 2>&1; then
     UI_INFO=''; UI_OK=''; UI_WARN=''; UI_ERR=''; UI_ASK=''
     UI_TICK='[ok]'; UI_CROSS='[x]'; UI_ARROW='>'; UI_BULLET='-'
     ui_spin_begin() { :; }; ui_spin_end() { :; }; ui_restore_cursor() { :; }
+    ui_input_step_hold() { :; }; _ui_input_drain() { :; }; _ui_input_pause() { :; }; _ui_input_resume() { :; }
+    _ui_input_menu_begin() { :; }; _ui_input_menu_end() { :; }; _ui_held_clr() { :; }
     ui_banner()     { printf '\n  %s\n' "${1:-Exasol Personal Local Starter Kit}"; [ -n "${2:-}" ] && printf '  %s\n' "$2"; printf '\n'; }
     ui_panel_begin() { printf '\n  -- %s --\n' "${1:-}"; }
     ui_panel_line()  { printf '   %s\n' "$1"; }
@@ -518,22 +520,94 @@ else:
     print("readonly")
 '
 
-# exakit_foreign_owner <id> <advertised> - for a component the kit did not
-# install, the tool that owns it. Sets _efo_kind (empty: no owner the kit can
-# name for sure), _efo_owner (its name on the screen), _efo_cmd (the command,
-# as shown and as the user can run it) and _efo_bin (the binary it acts on), or
-# _efo_why for a pyexasol the kit must not touch. Asks each owner read-only
-# questions only, never an update. uv and pyexasol only: every other component
-# has no owner command the kit can name, and keeps the line it always had.
+# exakit_exapump_min_version - the oldest exapump the kit will run, from this
+# kit copy's versions.json (components.exapump.min_version), else the
+# constant. Twin of Get-ExakitExapumpMinVersion.
+exakit_exapump_min_version() {
+    _emv="$(exakit_versions_pin components.exapump.min_version 2>/dev/null || true)"
+    case "$_emv" in
+        ''|*[!0-9.]*) _emv="$EXAKIT_EXAPUMP_MIN_VERSION_FALLBACK" ;;
+    esac
+    printf '%s\n' "$_emv"
+}
+
+# exakit_exapump_manual_command <path> <version> - one command line that puts
+# the verified exapump <version> release at <path> with sudo: the same asset
+# and the same SHA-256 the kit's own download checks. For a folder only an
+# administrator can write to. Empty when the kit has no digest for it.
+exakit_exapump_manual_command() {
+    command -v exapump_asset_name >/dev/null 2>&1 || return 0
+    _emc_asset="$(EXAKIT_EXAPUMP_VERSION="$2"; exapump_asset_name 2>/dev/null)"
+    _emc_sha="$(EXAKIT_EXAPUMP_VERSION="$2"; exapump_expected_sha256 "$_emc_asset" 2>/dev/null || true)"
+    [ -n "$_emc_asset" ] && [ -n "$_emc_sha" ] || return 0
+    # No pipe and no semicolon: the line is also the --json row's remedy,
+    # whose fields are separated by "|".
+    if command -v shasum >/dev/null 2>&1; then _emc_check="shasum -a 256"; else _emc_check="sha256sum"; fi
+    printf 'f="$(mktemp)" && curl --proto =https -fsSLo "$f" https://github.com/%s/releases/download/v%s/%s && test "$(%s < "$f")" = "%s  -" && sudo install -m 755 "$f" "%s"\n' \
+        "$EXAKIT_EXAPUMP_REPO" "$2" "$_emc_asset" "$_emc_check" "$_emc_sha" "$1"
+}
+
+# exakit_foreign_owner <id> <advertised> [binary] - for a component the kit did
+# not install, the tool that owns it. Sets _efo_kind (empty: no owner the kit
+# can name for sure), _efo_owner (its name on the screen), _efo_cmd (the
+# command, as shown and as the user can run it) and _efo_bin (the binary it
+# acts on), or _efo_why for one the kit must not touch (with _efo_cmd when
+# there is a command the user can run instead). Asks each owner read-only
+# questions only, never an update. uv, pyexasol and exapump only: every other
+# component has no owner command the kit can name, and keeps the line it
+# always had.
 #   uv        Homebrew  its path is under `brew --prefix` and brew lists uv
 #             pipx      its path ends in pipx's own venvs/uv
 #             installer the uv installer's receipt names its folder
 #   pyexasol  pip of the Python it was found in, only in a venv, the user
 #             site or a site the user can write to, never a PEP 668 one
+#   exapump   Homebrew  its path is under `brew --prefix` and brew lists it
+#             cargo     it is in ${CARGO_HOME:-~/.cargo}/bin. exapump is not
+#                       on crates.io, so cargo builds the release tag from
+#                       its repository
+#             replace   a plain file of the user's in a folder they can write
+#                       to (upstream install.sh puts it in ~/.local/bin): the
+#                       kit's verified download replaces it where it is
+#             readonly  a plain file in a folder only an administrator can
+#                       write to: kept, with the sudo command (_efo_why)
+#   A link the kit cannot trace to an owner is kept with the generic line.
+#   [binary] is the exapump to judge (the installer's), else the recorded one.
 # Twin of Get-ExakitForeignOwner in exakit-common.ps1.
 exakit_foreign_owner() {
     _efo_kind=""; _efo_owner=""; _efo_cmd=""; _efo_bin=""; _efo_why=""
     case "$1" in
+        exapump)
+            _efo_bin="${3:-}"
+            [ -n "$_efo_bin" ] || _efo_bin="$(exakit_exapump_bin 2>/dev/null || true)"
+            [ -n "$_efo_bin" ] && [ -x "$_efo_bin" ] || return 0
+            _efo_real="$(_exakit_resolve_link "$_efo_bin")"
+            if command -v brew >/dev/null 2>&1; then
+                _efo_at="$(brew --prefix 2>/dev/null || true)"
+                if { _exakit_path_under "$_efo_bin" "$_efo_at" || _exakit_path_under "$_efo_real" "$_efo_at"; } && \
+                   brew list --formula exapump >/dev/null 2>&1; then
+                    _efo_kind=brew; _efo_owner=Homebrew; _efo_cmd="brew upgrade exapump"; return 0
+                fi
+            fi
+            _efo_at="${CARGO_HOME:-$HOME/.cargo}/bin"
+            if _exakit_path_under "$_efo_bin" "$_efo_at" || _exakit_path_under "$_efo_real" "$_efo_at"; then
+                _efo_cmd="cargo install --git https://github.com/$EXAKIT_EXAPUMP_REPO --tag v$2 --locked --force exapump"
+                if command -v cargo >/dev/null 2>&1; then
+                    _efo_kind=cargo; _efo_owner=cargo
+                else
+                    _efo_why=nocargo
+                fi
+                return 0
+            fi
+            # Only a plain file is replaced: a link points into something that
+            # manages its own versions, and a file in it is not the user's alone.
+            [ -f "$_efo_bin" ] && [ ! -L "$_efo_bin" ] || return 0
+            if [ -w "$(dirname "$_efo_bin")" ] && [ -O "$_efo_bin" ] && command -v exapump_replace_in_place >/dev/null 2>&1; then
+                _efo_kind=replace; _efo_owner="the kit's verified download"; _efo_cmd="exakit update exapump"
+                return 0
+            fi
+            _efo_why=readonly
+            _efo_cmd="$(exakit_exapump_manual_command "$_efo_bin" "$2")"
+            ;;
         uv)
             _efo_bin="$(exakit_uv_report 2>/dev/null || true)"
             _efo_bin="${_efo_bin#*|}"; _efo_bin="${_efo_bin%%|*}"
@@ -584,9 +658,13 @@ _exakit_foreign_run() {
     _exakit_log_file "CMD   $_efo_cmd"
     ui_spin_begin "Updating $1 with $_efo_owner"
     case "$_efo_kind" in
-        brew) brew upgrade uv ;;
+        brew) brew upgrade "$1" ;;
         pipx) pipx upgrade uv ;;
         self) "$_efo_bin" self update "$2" ;;
+        cargo) cargo install --git "https://github.com/$EXAKIT_EXAPUMP_REPO" --tag "v$2" --locked --force exapump ;;
+        # In a subshell: a failed download or checksum ends there, without a
+        # failure note, and the user's file stays as it was.
+        replace) ( unset EXAKIT_DEFER_ERRORS; EXAKIT_READONLY_QUERY=1; exapump_replace_in_place "$_efo_bin" "$2" ) ;;
         pip) "$_efo_bin" -m pip install --upgrade pyexasol ;;
         pip-user) "$_efo_bin" -m pip install --user --upgrade pyexasol ;;
         *) false ;;
@@ -597,17 +675,20 @@ _exakit_foreign_run() {
 }
 
 # exakit_update_foreign <id> <installed> <advertised> - the `exakit update` arm
-# for a component the kit did not install. Behind the advertised version, uv
-# and pyexasol are updated THROUGH THE TOOL THAT OWNS THEM, never by writing
-# their files. An owner the kit cannot name, or an owner update that did not
-# work, keeps the component as it is with one line that says what to run: a
-# warning, never a failed update. Equal or newer is left alone (no downgrade).
-# Everything else keeps the line it always had. Uninstall is not affected:
-# the kit never removes what it did not install. _euf_outcome is the row's
-# outcome. Twin of Update-ExakitForeignComponent in exakit-common.ps1.
+# for a component the kit did not install. Behind the advertised version, uv,
+# pyexasol and exapump are updated THROUGH THE TOOL THAT OWNS THEM. The one
+# file the kit writes itself is a user's plain exapump in a folder they can
+# write to, replaced where it is by the kit's verified download (the user
+# still owns it, at the same path). An owner the kit cannot name, or an owner
+# update that did not work, keeps the component as it is with one line that
+# says what to run: a warning, never a failed update. Equal or newer is left
+# alone (no downgrade). Everything else keeps the line it always had.
+# Uninstall is not affected: the kit never removes what it did not install.
+# _euf_outcome is the row's outcome. Twin of Update-ExakitForeignComponent in
+# exakit-common.ps1.
 exakit_update_foreign() {
     _euf_id="$1"; _euf_cur="$2"; _euf_avail="$3"; _euf_outcome=skipped
-    case "$_euf_id" in uv|pyexasol) _euf_known=1 ;; *) _euf_known=0 ;; esac
+    case "$_euf_id" in uv|pyexasol|exapump) _euf_known=1 ;; *) _euf_known=0 ;; esac
     if [ "$_euf_known" = 1 ] && [ -n "$_euf_avail" ] && exakit_version_same "$_euf_cur" "$_euf_avail"; then
         _euf_outcome=current
         _exakit_update_note "$_euf_id" current "$_euf_cur" "$_euf_avail"
@@ -633,6 +714,13 @@ exakit_update_foreign() {
             managed)
                 info "Leaving pyexasol $_euf_cur as it is. Its Python ($(ui_tilde "$_efo_bin")) is managed by the operating system or a package manager (PEP 668), so the kit does not install into it. Update it with that package manager."
                 _euf_hint="kept as it is: its Python is externally managed (PEP 668), so the kit does not install into it. Update it with the package manager that manages that Python" ;;
+            readonly)
+                if [ -n "$_efo_cmd" ]; then _euf_how="update it yourself with: $_efo_cmd"; else _euf_how="update it the way you installed it."; fi
+                info "Leaving exapump $_euf_cur as it is. Only an administrator can change $(ui_tilde "$(dirname "$_efo_bin")"), so $_euf_how"
+                _euf_hint="kept as it is: only an administrator can change the folder it is in. Run the remedy yourself" ;;
+            nocargo)
+                info "Leaving exapump $_euf_cur as it is. It was installed with cargo, which is not on your PATH, so update it yourself with: $_efo_cmd"
+                _euf_hint="kept as it is: it was installed with cargo, which could not be found. Run the remedy yourself" ;;
             "")
                 info "Leaving $_euf_id $_euf_cur as it is. The kit did not install it and could not tell which tool did, so update it with the tool you installed it with."
                 _euf_hint="kept as it is: installed outside the kit, and the tool that installed it could not be found. Update it with that tool" ;;
@@ -640,17 +728,25 @@ exakit_update_foreign() {
                 info "Leaving pyexasol $_euf_cur as it is. The kit cannot update it safely in ${_efo_bin:+$(ui_tilde "$_efo_bin")}${_efo_bin:-its Python}, so update it the way you installed it."
                 _euf_hint="kept as it is: the kit cannot update it safely in that Python environment. Update it the way you installed it" ;;
         esac
-        _exakit_update_note "$_euf_id" skipped "$_euf_cur" "$_euf_avail" "" "" "$_euf_hint"
+        case "$_efo_why" in readonly|nocargo) _euf_remedy="$_efo_cmd" ;; *) _euf_remedy="" ;; esac
+        _exakit_update_note "$_euf_id" skipped "$_euf_cur" "$_euf_avail" "$_euf_remedy" "" "$_euf_hint"
         return 0
     fi
-    info "$_euf_id was installed with $_efo_owner. Updating it with: $_efo_cmd"
+    if [ "$_efo_kind" = replace ]; then
+        info "exapump in $(ui_tilde "$(dirname "$_efo_bin")") was not installed by the kit. Updating it where it is with the kit's verified download of exapump $_euf_avail."
+        _euf_how="updated where it is with the kit's verified download: $(ui_tilde "$_efo_bin")"
+    else
+        info "$_euf_id was installed with $_efo_owner. Updating it with: $_efo_cmd"
+        _euf_how="updated through its owner, $_efo_owner: $_efo_cmd"
+    fi
     if _exakit_foreign_run "$_euf_id" "$_euf_avail"; then
         _euf_now="$(exakit_component_current "$_euf_id" 2>/dev/null || true)"
         if [ -n "$_euf_now" ] && exakit_version_newer "$_euf_now" "$_euf_cur"; then
             _euf_outcome=updated
+            # The record follows the binary. Its path and owner stay the user's.
+            [ "$_euf_id" != exapump ] || manifest_set components.exapump.version "$_euf_now"
             ok "$_euf_id updated to $_euf_now ($_efo_owner)"
-            _exakit_update_note "$_euf_id" updated "$_euf_cur" "$_euf_now" "" "" \
-                "updated through its owner, $_efo_owner: $_efo_cmd"
+            _exakit_update_note "$_euf_id" updated "$_euf_cur" "$_euf_now" "" "" "$_euf_how"
             return 0
         fi
         warn "$_euf_id is still at $_euf_cur after updating it with $_efo_owner. There is no newer release there yet, so it stays as it is."
@@ -701,7 +797,14 @@ EXAKIT_PYEXASOL_VERSION="${EXAKIT_PYEXASOL_VERSION:-}"
 # 2.5.0 moves the deployment folder itself; kits before 0.3.1 do not follow
 # it, so its versions.json row carries min_kit_version 0.3.1.
 EXAKIT_PERSONAL_VERSION_FALLBACK="${EXAKIT_PERSONAL_VERSION_FALLBACK:-2.5.0}"
-EXAKIT_EXAPUMP_VERSION_FALLBACK="${EXAKIT_EXAPUMP_VERSION_FALLBACK:-0.14.1}"
+EXAKIT_EXAPUMP_VERSION_FALLBACK="${EXAKIT_EXAPUMP_VERSION_FALLBACK:-0.14.2}"
+# The oldest exapump the kit will run (components.exapump.min_version). Older
+# ones count a `?` inside a string or a comment as a placeholder (fixed in
+# exapump 0.9.2), and the preprocessor framework's release.sql has both, so
+# Step 3 failed with "Not enough parameters bound". A user's own exapump below
+# it is updated through its owner before the kit uses it, or the kit uses its
+# own (exapump_install).
+EXAKIT_EXAPUMP_MIN_VERSION_FALLBACK="${EXAKIT_EXAPUMP_MIN_VERSION_FALLBACK:-0.9.2}"
 EXAKIT_MCP_VERSION_FALLBACK="${EXAKIT_MCP_VERSION_FALLBACK:-2.4.0}"
 EXAKIT_PYEXASOL_VERSION_FALLBACK="${EXAKIT_PYEXASOL_VERSION_FALLBACK:-4.1.0}"
 # uv is the Python tool runner: uvx is the process the AI client launches to
@@ -712,7 +815,7 @@ EXAKIT_PYEXASOL_VERSION_FALLBACK="${EXAKIT_PYEXASOL_VERSION_FALLBACK:-4.1.0}"
 # will RUN at all: below it uv's bundled CA store trusts an emSign root whose
 # intermediate CA keys are compromised (GHSA-hq85-5cpj-mr62), so a uv already
 # on the machine is used only at or above this floor.
-EXAKIT_UV_VERSION_FALLBACK="${EXAKIT_UV_VERSION_FALLBACK:-0.13.9}"
+EXAKIT_UV_VERSION_FALLBACK="${EXAKIT_UV_VERSION_FALLBACK:-0.13.12}"
 EXAKIT_UV_MIN_VERSION_FALLBACK="${EXAKIT_UV_MIN_VERSION_FALLBACK:-0.13.4}"
 EXAKIT_UV_REPO="astral-sh/uv"
 # Marketplace add-ons (dash-server, ...) carry their own version constants in
@@ -918,6 +1021,7 @@ info() {
     if [ -n "${EXAKIT_ITEM_LOG:-}" ]; then
         printf 'INFO %s\n' "$*" >> "$EXAKIT_ITEM_LOG" 2>/dev/null || true
     elif [ "${EXAKIT_QUIET_DETAIL:-0}" != 1 ]; then
+        _ui_held_clr
         printf '    %s%s%s %s\n' "${UI_DIM:-}" "${UI_BULLET:--}" "${UI_RESET:-}" "$*"
     fi
     _exakit_log_file "INFO  $*"
@@ -926,6 +1030,7 @@ ok() {
     if [ -n "${EXAKIT_ITEM_LOG:-}" ]; then
         printf 'OK %s\n' "$*" >> "$EXAKIT_ITEM_LOG" 2>/dev/null || true
     elif [ "${EXAKIT_QUIET_DETAIL:-0}" != 1 ]; then
+        _ui_held_clr
         printf '      %s%s%s %s\n' "${UI_OK:-}" "${UI_TICK:-[ok]}" "${UI_RESET:-}" "$*"
     fi
     _exakit_log_file "OK    $*"
@@ -966,8 +1071,9 @@ info_step() {
 # its name and time (the installer's "Setup Utilities"):
 #
 #   ▸ Step 3/4  Setup Utilities
-#       ✓ Data Loader                            (14s)
-#       ███████░░░░░░░░░░░░░  1/3  SQL Preprocessor · verifying checksum (3s)
+#       ✓ Data Loader                                                (14s)
+#       2/3  SQL Preprocessor                   ███████░░░░░░░░░░░░░ (3s)
+#            verifying checksum
 #
 # Without a count each item is a spinner, then its tick and one dim line of
 # what was done.
@@ -994,11 +1100,13 @@ exakit_step_group_end() {
     EXAKIT_ITEM_TOTAL=0
     EXAKIT_ITEM_DONE=0
 }
-# exakit_item_line <mark> <title> [time] [detail] — an item's two lines. The
-# title is padded so the times line up; the detail is dim, one level further in.
+# exakit_item_line <mark> <title> [time] [detail] [width] — an item's two
+# lines. The title is padded to <width> (38 unless given) so the times line up;
+# the detail is dim, one level further in.
 exakit_item_line() {
+    _ui_held_clr
     if [ -n "${3:-}" ]; then
-        printf '    %s %-38s %s(%s)%s\n' "$1" "$2" "${UI_DIM:-}" "$3" "${UI_RESET:-}"
+        printf '    %s %-*s %s(%s)%s\n' "$1" "${5:-38}" "$2" "${UI_DIM:-}" "$3" "${UI_RESET:-}"
     else
         printf '    %s %s\n' "$1" "$2"
     fi
@@ -1032,16 +1140,19 @@ exakit_item_end() {
     _UI_SPIN_INDENT='  '
     _UI_SPIN_PREFIX=''
     # Drawn as a bar: the item leaves its name and time only (no versions, no
-    # detail line) - the bar already said what it was doing while it did it.
+    # detail line) - the bar already said what it was doing while it did it -
+    # with the time in the bar's time column, when a bar was drawn.
+    _eie_w=''
     if [ "${EXAKIT_ITEM_TOTAL:-0}" -gt 0 ] 2>/dev/null; then
         EXAKIT_ITEM_DONE=$(( ${EXAKIT_ITEM_DONE:-0} + 1 ))
         _eie_title="$EXAKIT_ITEM_TITLE"
         set -- "$_eie_rc" "$_eie_title" ""
+        command -v ui_bar_tick_width >/dev/null 2>&1 && _eie_w="$(ui_bar_tick_width)"
     fi
     if [ "$_eie_rc" -eq 0 ]; then
-        exakit_item_line "${UI_OK:-}${UI_TICK:-[ok]}${UI_RESET:-}" "$_eie_title" "${_eie_el}s" "${3:-}"
+        exakit_item_line "${UI_OK:-}${UI_TICK:-[ok]}${UI_RESET:-}" "$_eie_title" "${_eie_el}s" "${3:-}" "$_eie_w"
     else
-        exakit_item_line "${UI_ERR:-}${UI_CROSS:-[x]}${UI_RESET:-}" "$_eie_title" "${_eie_el}s"
+        exakit_item_line "${UI_ERR:-}${UI_CROSS:-[x]}${UI_RESET:-}" "$_eie_title" "${_eie_el}s" "" "$_eie_w"
         if [ -n "$_eie_log" ] && [ -s "$_eie_log" ]; then
             while IFS= read -r _eie_line || [ -n "$_eie_line" ]; do
                 case "$_eie_line" in
@@ -1075,6 +1186,9 @@ exakit_item_held() {
 # nothing that uses it runs inside a one-line step.
 # ⇄ twin: Write-ExakitHeading in exakit-common.ps1.
 heading() {
+    # A section of its own (the add-ons, the data): held like a step.
+    ui_input_step_hold
+    _ui_held_clr
     printf '  %s%s%s %s%s%s\n' "${UI_OK:-}" "${UI_ARROW:->}" "${UI_RESET:-}" "${UI_BOLD:-}" "$*" "${UI_RESET:-}"
     _exakit_log_file "INFO  $*"
 }
@@ -1100,13 +1214,15 @@ _exakit_defer_under_addon_table() {
 }
 warn() {
     if _exakit_defer_under_addon_table "$*"; then _exakit_log_file "WARN  $*"; return 0; fi
-    [ -n "${_UI_BAR_FILE:-}" ] && [ -t 1 ] && printf '\r\033[K'
+    [ -n "${_UI_BAR_FILE:-}" ] && [ -t 1 ] && printf '\r\033[J'
+    _ui_held_clr 2 >&2
     printf '      %s!%s %s\n'  "${UI_WARN:-}" "${UI_RESET:-}" "$*" >&2
     _exakit_log_file "WARN  $*"
 }
 error() {
     if _exakit_defer_under_addon_table "$*"; then _exakit_log_file "ERROR $*"; return 0; fi
-    [ -n "${_UI_BAR_FILE:-}" ] && [ -t 1 ] && printf '\r\033[K'
+    [ -n "${_UI_BAR_FILE:-}" ] && [ -t 1 ] && printf '\r\033[J'
+    _ui_held_clr 2 >&2
     printf '      %s%s%s %s\n' "${UI_ERR:-}"  "${UI_CROSS:-[x]}" "${UI_RESET:-}" "$*" >&2
     _exakit_log_file "ERROR $*"
 }
@@ -1753,6 +1869,9 @@ ui_checkbox_menu() {
     # A click ticks or unticks the row under it, like Space; Enter still
     # confirms. _cb_at[i] is the line row i starts on within the frame.
     _cb_at=()
+    # Only keys pressed once the menu is up answer it (_ui_input_drain).
+    _ui_input_drain
+    _ui_input_menu_begin
     ui_mouse_on
     while :; do
         if [ "$_cb_first" -ne 1 ] && [ "$UI_FANCY" = 1 ]; then
@@ -1921,6 +2040,7 @@ ui_checkbox_menu() {
         fi
     done
     ui_mouse_off
+    _ui_input_menu_end
     EXAKIT_CHECKBOX_SELECTION="$(printf '%s' "$_cb_sel" | tr ',' '\n' | sort -n | paste -sd, -)"
     EXAKIT_CHECKBOX_EXCLUSIVE=""
     EXAKIT_CHECKBOX_GROUP=""
@@ -2357,7 +2477,15 @@ run_logged() {
     _exakit_log_file "CMD   $*"
     if [ -n "${EXAKIT_LOG_FILE:-}" ]; then
         ui_spin_begin "${EXAKIT_ACTIVE_LABEL:-working}"
-        "$@" >> "$EXAKIT_LOG_FILE" 2>&1
+        # Its output goes to the log, so a question it asked on the terminal
+        # could never be seen, nor answered under a step's hold:
+        # standard input is closed (/dev/null) when it is the terminal, as in
+        # an unattended run. Input a caller redirects (a file) is kept.
+        if [ -t 0 ]; then
+            "$@" >> "$EXAKIT_LOG_FILE" 2>&1 < /dev/null
+        else
+            "$@" >> "$EXAKIT_LOG_FILE" 2>&1
+        fi
         _run_logged_rc=$?
         ui_spin_end
         return $_run_logged_rc
@@ -2381,8 +2509,11 @@ confirm() {
     if [ "$_default" = "y" ]; then _hint="[Y/n]"; else _hint="[y/N]"; fi
     # Never under a live spinner or bar (see ui_line_release).
     command -v ui_line_release >/dev/null 2>&1 && ui_line_release
+    # Keys typed before the question are dropped; the answer shows as typed.
+    _ui_input_pause
     printf '    %s?%s %s %s%s%s ' "${UI_ASK:-}" "${UI_RESET:-}" "$_question" "${UI_DIM:-}" "$_hint" "${UI_RESET:-}"
     if [ "$_tty" = "/dev/tty" ]; then read -r _answer < /dev/tty; else read -r _answer; fi
+    _ui_input_resume
     _answer="${_answer:-$_default}"
     case "$_answer" in
         y|Y|yes|YES|Yes) return 0 ;;
@@ -2521,16 +2652,21 @@ exakit_drop_key_escapes() {
 # sends an escape sequence (an arrow, Delete) does nothing
 # (exakit_drop_key_escapes).
 exakit_read_hidden() {
+    # Never under a live spinner or bar: its next frame paints over the prompt.
+    # First, because a bar that stops gives back the terminal it held.
+    command -v ui_line_release >/dev/null 2>&1 && ui_line_release /dev/tty
+    # Keys typed before the question are dropped (_ui_input_pause); a step's
+    # hold comes back after the answer (_ui_input_resume).
+    _ui_input_pause
     _erh_saved="$(stty -g < /dev/tty 2>/dev/null)"
     stty -echo < /dev/tty 2>/dev/null || return 1
-    # Never under a live spinner or bar: its next frame paints over the prompt.
-    command -v ui_line_release >/dev/null 2>&1 && ui_line_release /dev/tty
     trap 'stty "${_erh_saved:-echo}" < /dev/tty 2>/dev/null; printf "\n" > /dev/tty; exit 130' INT TERM
     printf '    %s?%s %s (input hidden): ' "${UI_ASK:-}" "${UI_RESET:-}" "$1" > /dev/tty
     # Unset first: an exported name (even empty) stays exported when assigned.
     unset _erh_value
     IFS= read -r _erh_value < /dev/tty
     stty "${_erh_saved:-echo}" < /dev/tty 2>/dev/null
+    _ui_input_resume
     trap - INT TERM
     printf '\n' > /dev/tty
     exakit_drop_key_escapes "$_erh_value"
@@ -2549,12 +2685,15 @@ prompt_text() {
     # Never under a live spinner or bar (see ui_line_release). The question
     # goes to stderr, stdout being the answer.
     command -v ui_line_release >/dev/null 2>&1 && ui_line_release /dev/stderr
+    # Keys typed before the question are dropped; the answer shows as typed.
+    _ui_input_pause
     if [ -n "$_default" ]; then
         printf '    %s?%s %s %s[%s]%s ' "${UI_ASK:-}" "${UI_RESET:-}" "$_question" "${UI_DIM:-}" "$_default" "${UI_RESET:-}" >&2
     else
         printf '    %s?%s %s ' "${UI_ASK:-}" "${UI_RESET:-}" "$_question" >&2
     fi
     if [ "$_tty" = "/dev/tty" ]; then read -r _answer < /dev/tty; else read -r _answer; fi
+    _ui_input_resume
     printf '%s\n' "${_answer:-$_default}"
 }
 
@@ -2766,18 +2905,18 @@ exakit_uv_target() {
 # .sha256 sidecars and re-hashed from the downloaded archives before pinning.
 exakit_uv_pinned_sha256() {
     case "$1" in
-        uv-0.13.9-linux-aarch64)  echo "0797542018e541a9288855df555c8077eed06f7a47d206362030480e8ecc9f3d" ;;
-        uv-0.13.9-linux-x86_64)   echo "a7fbaff2b9a271d85c1bdb540941090fd1ce011797b4abeb48e4dcd39c2471d5" ;;
-        uv-0.13.9-macos-aarch64)  echo "5aeca67f2283f75235de40d0bd9c0a5bbc5fce23b6d48b3bf9fa1b2db08382ca" ;;
-        uv-0.13.9-macos-x86_64)   echo "617a3211261b0fc739562f0071aa34e9739797c510208ede8e2977c30903d041" ;;
-        uv-0.13.9-windows-x86_64) echo "edd61f7f5728a56cc62455386661860bdfc7bab65872f39b0c25bdcc1d8e1beb" ;;
+        uv-0.13.12-linux-aarch64)  echo "33566e9a9736a658745e843cae59e9d749c46b370ec1a96394a1bbae4cfc64bc" ;;
+        uv-0.13.12-linux-x86_64)   echo "0bc2e0afabc7791518b20545e54bc5dec8c401b4063ce4b5060133a73210f8ee" ;;
+        uv-0.13.12-macos-aarch64)  echo "d905e1a64548255c3ed1235fc933e5f7d0d5b7351d2b458c715d47577fe1412c" ;;
+        uv-0.13.12-macos-x86_64)   echo "ed4e96c5b2c69dc1d3f0866ad5e3b659eeb6bd3e0f2dcf60b7c7d8fa39e77e72" ;;
+        uv-0.13.12-windows-x86_64) echo "12c4aa5774d2924cbc8b9b7a6b351951f9dfc5d7f11995742ed558434114bd1d" ;;
         *) echo "" ;;
     esac
 }
 
 # exakit_uv_binary_sha256 uv-<version>-<platform> — the SHA-256 of the uv
 # binary inside each release archive a kit pinned and verified (0.13.6 in kit
-# 0.2.3, 0.13.7 in 0.2.4 and 0.2.5, 0.13.8 in 0.3.0, 0.13.9 since). How a uv
+# 0.2.3, 0.13.7 in 0.2.4 and 0.2.5, 0.13.8 in 0.3.0, 0.13.9 in 0.3.1, 0.13.12 since). How a uv
 # the kit put in EXAKIT_BIN_DIR is told apart from one the user put there when
 # no ownership receipt says so (_exakit_legacy_kit_owned): kits 0.2.3 to 0.2.5
 # wrote none, and a full uninstall keeps uv (a shared tool) but removes the
@@ -2809,6 +2948,11 @@ exakit_uv_binary_sha256() {
         uv-0.13.9-macos-aarch64)  printf '%s\n' 0e17c316d23b33b4e840669f516f5cb7f5c1faa816ebd3824052ab50082ecefb ;;
         uv-0.13.9-macos-x86_64)   printf '%s\n' 9d275208c058354f9b300ea46a499c7a29de3249ae839503cadff2c01c159d69 ;;
         uv-0.13.9-windows-x86_64) printf '%s\n' 7e6349bc24cfc7249f892c41298e4371826a19008c3cbcfe13eacd08ac398470 ;;
+        uv-0.13.12-linux-aarch64)  printf '%s\n' cb19f3e2195c0208d90e51283c1eb325bf7e0559f03957fa048b8ad795b82186 ;;
+        uv-0.13.12-linux-x86_64)   printf '%s\n' c08c4ed6732dbf98df97084193c0bf37e377ffac7ea84be32e6ffd00e04c4b33 ;;
+        uv-0.13.12-macos-aarch64)  printf '%s\n' fb57fbc82951dbe55d3d2733ec4632fc3ce7988a546cc82b998841d56fb6c2ce ;;
+        uv-0.13.12-macos-x86_64)   printf '%s\n' bba1831de4be067c5ff526e2273f1a754f789960291759d081eddd215e5a0e73 ;;
+        uv-0.13.12-windows-x86_64) printf '%s\n' e7dda63e9ff3a853ccc9fab500cd76ee5d1d9b33565ffc51f0d29561c23e3be3 ;;
         *) printf '\n' ;;
     esac
 }
@@ -7105,12 +7249,16 @@ EXAKIT_MM_ABOUT
                # table. The line is the table's now: stopped, nesting zeroed.
                # Twin of the same block in Show-ExakitMarketplaceMenu.
                [ -n "${_UI_SPIN_PID:-}" ] && ui_spin_end_all
+               # Only keys pressed once the table is up answer it; it owns the
+               # terminal while it runs (_ui_input_pause).
+               _ui_input_pause
                EXAKIT_MARKETPLACE_VERSIONS_DOC="$(_exakit_marketplace_versions_doc 2>/dev/null || true)" \
                run_python_any "$_mm_root/marketplace/launch.py" "$_mm_root" marketplace \
                    --states "$_mm_state" --about "$_mm_state.about" --out "$_mm_result" \
                    --defaults "${EXAKIT_MARKETPLACE_PRESELECT:-}" \
                    --only "${EXAKIT_MARKETPLACE_ONLY:-}" --apply
                 _mm_ui_rc=$?
+                _ui_input_resume
                 rm -f "$_mm_state" "$_mm_state.about" "$_mm_result"
                 [ "$_mm_ui_rc" -eq 0 ] && return 0
                 [ "$_mm_ui_rc" -eq 10 ] && { info "Marketplace closed — nothing was installed."; return 0; }
@@ -7911,6 +8059,10 @@ exakit_addons_early_begin() {
     (
         # Nothing of this reaches the screen, and it asks nothing.
         exec </dev/null >>"${_aeb_log:-/dev/null}" 2>&1
+        # Nor does it touch the terminal: the keys are held by the install in
+        # front, which gives the terminal back. Nothing in here takes a hold
+        # (a heading) or lets one go (a die).
+        _UI_STTY_SAVED=''; _UI_STEP_HELD=1
         EXAKIT_LOG_FILE="$_aeb_log"
         export EXAKIT_LOG_FILE
         UI_FANCY=0
@@ -11557,6 +11709,10 @@ step_version_drift() {
 # arrow and bold title, set off by a blank line. begin_step draws its steps with
 # it, and `exakit persona add` its three. ⇄ twin: Write-ExakitStepHeading.
 exakit_step_heading() {
+    # From here an Enter typed while the step works moves no line and the keys
+    # are not kept; its questions drop them and show their own typing.
+    ui_input_step_hold
+    _ui_held_clr
     printf '\n  %s%s%s %s%s%s\n' \
         "${UI_ACCENT:-}" "${UI_ARROW:->}" "${UI_RESET:-}" \
         "${UI_BOLD:-}" "$1" "${UI_RESET:-}"
@@ -11734,6 +11890,9 @@ exakit_enable_failure_handling() {
 # Call at the very end of a successful run.
 exakit_finish() {
     trap - EXIT
+    # The trap that went gave the terminal back; a step's hold still on is
+    # given back at exit by a trap of its own.
+    [ "${_UI_STEP_HELD:-0}" = 1 ] && command -v _ui_input_exit_guard >/dev/null 2>&1 && _ui_input_exit_guard
     exakit_sweep_tmp
     rollback_discard
     exakit_release_lock
@@ -11776,9 +11935,13 @@ fetch() {
     else
         _fetch_retry="--retry 3"; _fetch_retry_all="$(_exakit_curl_retry_all)"; _fetch_connect=15; _fetch_stall=60
     fi
+    # _EXAKIT_FETCH_HEADERS (exakit_fetch_live only): the response headers go
+    # to that file as they arrive, so the spinner can say the download's size.
+    # Unset, the command is the one it always was.
     # shellcheck disable=SC2086 -- the retry words are meant to split
     curl -fL --proto '=https' $_fetch_retry $_fetch_retry_all --connect-timeout "$_fetch_connect" \
         --speed-limit 1024 --speed-time "$_fetch_stall" -C - \
+        ${_EXAKIT_FETCH_HEADERS:+-D "$_EXAKIT_FETCH_HEADERS"} \
         -sS -o "$_dest" "$_url"
     _fetch_rc=$?
     ui_spin_end
@@ -11826,6 +11989,32 @@ fetch_soft() {
     EXAKIT_READONLY_QUERY=1 _EXAKIT_FETCH_BUDGET=soft fetch_quiet "$@"
 }
 
+# exakit_fetch_live <fetch|fetch_soft> <url> <dest> — that download, unchanged
+# (its retries, proxy, TLS, budget and failure words are the function's own),
+# with its size, total and speed on the spinner line while it runs. Only under
+# a live label (ui_spin_live_begin) and only on a terminal that animates:
+# anywhere else it is exactly the plain call. The size is the file curl is
+# writing; the total is the Content-Length curl is told after the redirects
+# (curl -D, into a file beside the download that goes with it). Nothing runs
+# beside the download: the spinner's own animator looks, so nothing is left
+# behind by a failure or a Ctrl-C. Twin: Get-ExakitFileLive in
+# exakit-common.ps1.
+exakit_fetch_live() {
+    _efl_fn="$1"; shift
+    if [ -z "${_UI_SPIN_LIVE:-}" ] || [ "${UI_FANCY:-0}" != 1 ] || [ ! -t 1 ]; then
+        "$_efl_fn" "$@"
+        return $?
+    fi
+    _efl_head="$2.headers"
+    rm -f "$_efl_head"
+    ui_spin_live_watch "$2" "$_efl_head"
+    _EXAKIT_FETCH_HEADERS="$_efl_head" "$_efl_fn" "$@"
+    _efl_rc=$?
+    ui_spin_live_watch
+    rm -f "$_efl_head"
+    return "$_efl_rc"
+}
+
 # sha256_of <file>
 sha256_of() {
     if command -v shasum >/dev/null 2>&1; then
@@ -11837,9 +12026,10 @@ sha256_of() {
     fi
 }
 
-# verify_sha256 <file> <expected-hash>
+# verify_sha256 <file> <expected-hash> [<its sha256>] — the third, when the
+# caller already hashed the file (under a spinner), saves hashing it twice.
 verify_sha256() {
-    _actual="$(sha256_of "$1")"
+    _actual="${3:-$(sha256_of "$1")}"
     if [ "$_actual" != "$2" ]; then
         error "Checksum mismatch for $(basename "$1")"
         error "  expected: $2"
@@ -11849,12 +12039,13 @@ verify_sha256() {
     ok "Checksum verified: $(basename "$1")"
 }
 
-# verify_sha256_from_file <file> <checksums.txt> — looks the file up by name.
+# verify_sha256_from_file <file> <checksums.txt> [<its sha256>] — looks the
+# file up by name.
 verify_sha256_from_file() {
     _name="$(basename "$1")"
     _expected="$(awk -v f="$_name" '$2 == f || $2 == "*"f {print $1; exit}' "$2")"
     [ -n "$_expected" ] || die "No checksum entry for $_name in $(basename "$2")"
-    verify_sha256 "$1" "$_expected"
+    verify_sha256 "$1" "$_expected" "${3:-}"
 }
 
 # ---------------------------------------------------------------------------
@@ -17753,10 +17944,13 @@ _exakit_autostart_register() {
             # on a headless box - "starts at login" was silently "starts only
             # while you are logged in". Best-effort self-linger; when it is
             # refused (some distros gate it behind polkit), say what the
-            # machine's admin has to run rather than pretending.
+            # machine's admin has to run rather than pretending. Never asked on
+            # the terminal (--no-ask-password): a polkit agent's password prompt
+            # under a step's hold could not be answered, and the admin line
+            # below is the answer to a refusal.
             if command -v loginctl >/dev/null 2>&1 && \
                [ "$(loginctl show-user "$USER" --property=Linger --value 2>/dev/null)" != "yes" ]; then
-                if loginctl enable-linger >/dev/null 2>&1; then
+                if loginctl enable-linger --no-ask-password >/dev/null 2>&1 < /dev/null; then
                     _exakit_log_file "OK    lingering enabled: $_ar_id survives logout and runs at boot"
                 else
                     warn "$_ar_id starts at login, but only while you stay logged in: enabling lingering was refused."
@@ -18217,8 +18411,11 @@ EXAKIT_UM_PANEL_EOF
     esac
     _um_tty="$(_exakit_prompt_tty)"
     [ -n "$_um_tty" ] || die "uninstall needs an interactive terminal to confirm; use --yes for the scripted full uninstall."
+    # Keys typed before the question are dropped; the answer shows as typed.
+    _ui_input_pause
     printf '\033[1;31m  !\033[0m Type \033[1mUNINSTALL\033[0m to remove the items above (anything else cancels): '
     if [ "$_um_tty" = "/dev/tty" ]; then read -r _um_answer < /dev/tty; else read -r _um_answer; fi
+    _ui_input_resume
     [ "$_um_answer" = "UNINSTALL" ] || { info "Uninstall cancelled — nothing was removed."; return 0; }
 
     printf '\n'

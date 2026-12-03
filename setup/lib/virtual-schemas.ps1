@@ -873,6 +873,8 @@ function Read-ExakitVsHidden {
     } else {
         Write-Host ("    {0}?{1} {2} ({3}): " -f $script:UiAsk, $script:UiReset, $Label, $Note) -NoNewline
     }
+    # Keys typed before the question are dropped (Clear-ExakitKeyBuffer).
+    Clear-ExakitKeyBuffer
     $secure = Read-Host -AsSecureString
     # The rest of a multi-line paste answers no later question.
     Clear-ExakitVsPendingKeys
@@ -902,6 +904,8 @@ function Clear-ExakitVsPendingKeys {
 # at the question - is discarded. A console that cannot read single keys
 # answers "enter". Twin of _exakit_vs_key.
 function Read-ExakitVsKey {
+    # Keys typed before the question are dropped (Clear-ExakitKeyBuffer).
+    Clear-ExakitKeyBuffer
     try {
         while ($true) {
             $key = [Console]::ReadKey($true)
@@ -1351,7 +1355,7 @@ function Show-ExakitVsPlan {
 # the line-by-line path. Twin of _exakit_vs_source_exists.
 function Test-ExakitVsSourceExists {
     param([string]$Name)
-    if (-not $Name -or $Name -cnotmatch '^[a-z][a-z0-9_]{0,39}$') { return $false }
+    if (-not $Name -or $Name -cnotmatch '^[a-z0-9][a-z0-9_]{0,39}$') { return $false }
     $folder = Join-Path (Join-Path $script:ExakitHome "sources") $Name
     return (Test-Path -LiteralPath (Join-Path $folder "config.json") -PathType Leaf)
 }
@@ -1443,78 +1447,219 @@ function Invoke-ExakitVsRepoint {
     Invoke-ExakitVsMenuChild "connect" $argv
 }
 
-# Invoke-ExakitVsMenuChild <command> <arguments> - one action of the menu, run
-# as `exakit <command> ...` in a child: the sub-commands end with exit, and
-# the menu goes on after it. Twin of the ( cmd_source ... ) subshells.
+# Invoke-ExakitVsMenuChild <command> <arguments> [-Capture] - one action of the
+# menu, run as `exakit <command> ...` in a child: the sub-commands end with
+# exit, and the menu goes on after it. -Capture returns what it printed, as
+# lines, instead of showing it. Twin of the ( cmd_source ... ) subshells.
 function Invoke-ExakitVsMenuChild {
-    param([string]$Command, [string[]]$Arguments = @())
+    param([string]$Command, [string[]]$Arguments = @(), [switch]$Capture)
     # exakit.ps1, which Invoke-CmdSource names before it opens a menu.
     $self = "" + $script:ExakitVsSelf
     if (-not $self) { $self = Join-Path (Split-Path -Parent $PSScriptRoot) "exakit.ps1" }
     $shell = (Get-Process -Id $PID).Path
+    if ($Capture) {
+        # Its error lines too, as text: under Stop, 5.1 would end the menu on
+        # the first one.
+        $previous = $ErrorActionPreference
+        try {
+            $ErrorActionPreference = "Continue"
+            $out = @(& $shell -NoProfile -ExecutionPolicy Bypass -File $self $Command @Arguments 2>&1)
+        } finally { $ErrorActionPreference = $previous }
+        return @($out | ForEach-Object { "$_" })
+    }
     & $shell -NoProfile -ExecutionPolicy Bypass -File $self $Command @Arguments
 }
 
-# Invoke-ExakitVsSourceMenu <name> - exakit source <name> at a console: the
-# card, then what to do with it; a source that is not ready has its fix first.
-# After each action the card again, as the source is now; q quits. $true when
-# the source is gone (removed). Twin of _exakit_vs_source_menu.
-function Invoke-ExakitVsSourceMenu {
-    param([string]$Name)
+# --- one screen at a time -----------------------------------------------------
+# At a console that can draw, the picker and a source's menu draw one screen at
+# a time in the console's alternate screen (Enter-ExakitAltScreen), as less
+# does: each list, each card with its menu and each action's result on a clean
+# screen of its own, and the person's own screen back as it was when they
+# leave. Without one they print as they always have. Twin of the block of the
+# same name in virtual-schemas.sh.
+
+# Test-ExakitVsScreenOk - a person at a console that can draw: both ends a
+# console. Twin of _exakit_vs_screen_ok.
+function Test-ExakitVsScreenOk {
+    if (-not $script:UiFancy) { return $false }
+    if (-not (Test-ExakitMenuConsole)) { return $false }
+    try { if ([Console]::IsOutputRedirected) { return $false } } catch { return $false }
+    return $true
+}
+
+# Show-ExakitVsScreenTitle <label> <name> - an action's own screen: clean, and
+# its title (a right-pointing triangle, the label, a middle dot, the name),
+# above what the action says. Twin of _exakit_vs_screen_title.
+function Show-ExakitVsScreenTitle {
+    param([string]$Label, [string]$Name)
+    Clear-ExakitScreen
+    Write-Host ""
+    Write-Host ("  " + $script:UiBold + [string][char]0x25B8 + " " + $Label + " " + $script:UiMidDot + " " + $Name + $script:UiReset)
+    Write-Host ""
+}
+
+# Wait-ExakitVsScreenBack <where> - the result stays on screen until Enter (or
+# q), the dim line under it says where Enter goes. Only keys pressed once the
+# line is up count (Clear-ExakitKeyBuffer). Twin of _exakit_vs_screen_back.
+function Wait-ExakitVsScreenBack {
+    param([string]$Where)
+    Write-Host ""
+    Write-Host ("  " + $script:UiDim + "Enter: back to " + $Where + $script:UiReset) -NoNewline
+    Clear-ExakitKeyBuffer
     while ($true) {
-        $card = Get-ExakitVsCard -Name $Name
-        if ($null -eq $card) { return $false }
-        Write-Host ""
-        Show-ExakitVsCard -Card $card -Menu
-        $rows = @(); $acts = @()
-        if ($card.fix) { $rows += ($script:UiCross + " " + $card.fix.label); $acts += ("" + $card.fix.action) }
-        $rows += @("Tables and columns          (describe)", "Test it now                 (check)",
-                   "Pick up new tables          (refresh)", "New password or token       (reauth)",
-                   "Move to a new host          (re-point)", "Disconnect for now          (disconnect)",
-                   "Remove it                   (remove)")
-        $acts += @("describe", "check", "refresh", "reauth", "repoint", "disconnect", "remove")
-        Write-Host ""
-        Write-Host ("  " + $script:UiBold + "What do you want to do?" + $script:UiReset)
-        $pick = Read-ExakitPickMenu -Rows $rows -Enter "Enter to choose"
-        if ($pick -le 0) { return $false }
-        $act = $acts[$pick - 1]
-        Write-Host ""
-        if ($act -eq "repoint") { Invoke-ExakitVsRepoint -Name $Name -Connector ("" + $card.connector) -Card $card }
-        elseif ($act -eq "reconnect") { Invoke-ExakitVsMenuChild "connect" @(("" + $card.connector), "--name", $Name) }
-        else { Invoke-ExakitVsMenuChild "source" @($act, $Name) }
-        if (-not (Test-ExakitVsSourceExists $Name)) { return $true }
+        $key = Read-ExakitMenuKey
+        if ($null -eq $key -or $key.Name -eq "Enter") { break }
+        if ($key.Name -eq "Char" -and $key.Char -match '^[qQ]$') { break }
+    }
+    Write-Host ""
+}
+
+# Format-ExakitVsScreenPage <lines> <label> <name> - the reader's lines for an
+# action's output (Show-ExakitPager): its title first, then each line as one
+# console row, cut to the console. Twin of _exakit_vs_screen_page.
+function Format-ExakitVsScreenPage {
+    param([string[]]$Lines = @(), [string]$Label, [string]$Name)
+    $cols = 80; try { $cols = [Console]::WindowWidth } catch { }
+    if ("$env:COLUMNS" -match '^[0-9]+$' -and [int]$env:COLUMNS -ge 20) { $cols = [int]$env:COLUMNS }
+    if ($cols -lt 20) { $cols = 80 }
+    $w = $cols - 1
+    $page = @("", ("  " + $script:UiBold + [string][char]0x25B8 + " " + $Label + " " + $script:UiMidDot + " " + $Name + $script:UiReset), "")
+    $body = @($Lines | ForEach-Object { ("" + $_).TrimEnd("`r") })
+    while ($body.Count -gt 0 -and -not $body[$body.Count - 1].Trim()) { $body = @($body | Select-Object -First ($body.Count - 1)) }
+    foreach ($l in $body) {
+        if ($l.Length -gt $w) { $l = $l.Substring(0, $w - 1) + $script:UiEllipsis }
+        $page += $l
+    }
+    return $page
+}
+
+# Invoke-ExakitVsSourceMenu <name> [-Back <where>] - exakit source <name> at a
+# console: the card, then what to do with it; a source that is not ready has
+# its fix first. After each action the card again, as the source is now; q
+# quits (back to the list when the picker opened it: -Back is "Sources" then).
+# $true when the source is gone (removed). One screen at a time
+# (Test-ExakitVsScreenOk): the card and its menu on a clean screen, the cursor
+# on the action used last; an action's output on its own screen under its
+# title, until Enter; Tables and columns in the reader (Show-ExakitPager).
+# Twin of _exakit_vs_source_menu.
+function Invoke-ExakitVsSourceMenu {
+    param([string]$Name, [string]$Back = "")
+    $screen = [bool](Test-ExakitVsScreenOk)
+    $own = $false
+    if ($screen) { $own = [bool](Enter-ExakitAltScreen) }
+    try {
+        $last = ""
+        while ($true) {
+            if ($screen) { Clear-ExakitScreen }
+            $card = Get-ExakitVsCard -Name $Name
+            if ($null -eq $card) {
+                if ($screen) {
+                    # What the engine said, where the person will still see it.
+                    if ($own) { Exit-ExakitAltScreen; [void](Get-ExakitVsCard -Name $Name) }
+                    elseif ($Back) { Wait-ExakitVsScreenBack $Back }
+                }
+                return $false
+            }
+            Write-Host ""
+            Show-ExakitVsCard -Card $card -Menu
+            $rows = @(); $acts = @()
+            if ($card.fix) { $rows += ($script:UiCross + " " + $card.fix.label); $acts += ("" + $card.fix.action) }
+            $rows += @("Tables and columns          (describe)", "Test it now                 (check)",
+                       "Pick up new tables          (refresh)", "New password or token       (reauth)",
+                       "Move to a new host          (re-point)", "Disconnect for now          (disconnect)",
+                       "Remove it                   (remove)")
+            $acts += @("describe", "check", "refresh", "reauth", "repoint", "disconnect", "remove")
+            Write-Host ""
+            Write-Host ("  " + $script:UiBold + "What do you want to do?" + $script:UiReset)
+            # Back on the card, the cursor where it was: on the action used last.
+            $start = 1
+            if ($screen -and $last) { $i = [Array]::IndexOf([string[]]$acts, $last); if ($i -ge 0) { $start = $i + 1 } }
+            $pick = Read-ExakitPickMenu -Rows $rows -Enter "Enter to choose" -Start $start
+            if ($pick -le 0) { return $false }
+            $act = $acts[$pick - 1]
+            $last = $act
+            $label = ""
+            if ($screen) {
+                # The row's words, without the command in brackets or the fix's cross.
+                $label = ("" + $rows[$pick - 1]) -replace '\s+\([^)]*\)$', ''
+                if ($label.StartsWith($script:UiCross + " ")) { $label = $label.Substring($script:UiCross.Length + 1) }
+                Show-ExakitVsScreenTitle -Label $label -Name $Name
+            } else { Write-Host "" }
+            $paged = $false
+            if ($act -eq "repoint") { Invoke-ExakitVsRepoint -Name $Name -Connector ("" + $card.connector) -Card $card }
+            elseif ($act -eq "reconnect") { Invoke-ExakitVsMenuChild "connect" @(("" + $card.connector), "--name", $Name) }
+            elseif ($screen -and $act -eq "describe") {
+                # A long list of tables scrolls: the output in the reader, its
+                # title first; q or Enter there is back to the card.
+                $said = @(Invoke-ExakitVsMenuChild "source" @("describe", $Name) -Capture)
+                $page = Format-ExakitVsScreenPage -Lines $said -Label $label -Name $Name
+                if (Show-ExakitPager -Lines $page -Footer ("Enter: back to " + $Name)) { $paged = $true }
+                else { foreach ($l in $said) { Write-Host $l } }
+            }
+            else { Invoke-ExakitVsMenuChild "source" @($act, $Name) }
+            if (-not (Test-ExakitVsSourceExists $Name)) {
+                if ($screen) {
+                    # Gone: back to the list after its result, or - opened on its
+                    # own - the person's screen back, with what happened said there.
+                    if ($Back) { Wait-ExakitVsScreenBack $Back }
+                    elseif ($own) { Exit-ExakitAltScreen; Ok "$Name removed" }
+                }
+                return $true
+            }
+            if ($screen -and -not $paged) { Wait-ExakitVsScreenBack $Name }
+        }
+    } finally {
+        if ($own) { Exit-ExakitAltScreen }
     }
 }
 
 # Invoke-ExakitVsSourcePicker - exakit source at a console: every source in a
 # box (name, connector, status, tables); Enter opens one, q quits. Back from a
-# source, the box again, as the sources are now. Twin of _exakit_vs_source_picker.
+# source, the box again, as the sources are now. One screen at a time
+# (Test-ExakitVsScreenOk): the box on a clean screen, and q on a source's card
+# is back here. Twin of _exakit_vs_source_picker.
 function Invoke-ExakitVsSourcePicker {
     $at = 1
-    while ($true) {
-        $run = Invoke-ExakitVsEngine -Arguments @("cards")
-        $r = Show-ExakitVsLines -Lines $run.Lines
-        if ($null -eq $r) { return }
-        $all = @($r.sources)
-        if ($all.Count -eq 0) { Info "No sources yet. Connect one: exakit connect"; return }
-        $cells = @()
-        foreach ($s in $all) {
-            $state = $script:UiTick; if (-not $s.ready) { $state = $script:UiCross }
-            $tables = "-"; if ($null -ne $s.tables) { $tables = "" + $s.tables }
-            $c = @(("" + $s.name), ("" + $s.connector_name), ($state + " " + $s.reason), $tables)
-            for ($i = 0; $i -lt 4; $i++) { if ($c[$i].Length -gt 34) { $c[$i] = $c[$i].Substring(0, 33) + $script:UiEllipsis } }
-            $cells += , $c
+    $screen = [bool](Test-ExakitVsScreenOk)
+    $own = $false
+    if ($screen) { $own = [bool](Enter-ExakitAltScreen) }
+    try {
+        while ($true) {
+            $run = Invoke-ExakitVsEngine -Arguments @("cards")
+            if ($screen) { Clear-ExakitScreen }
+            $r = Show-ExakitVsLines -Lines $run.Lines
+            if ($null -eq $r) {
+                # No list: the person's screen back, and what the engine said on it.
+                if ($own) { Exit-ExakitAltScreen; [void](Show-ExakitVsLines -Lines $run.Lines) }
+                return
+            }
+            $all = @($r.sources)
+            if ($all.Count -eq 0) {
+                if ($own) { Exit-ExakitAltScreen }
+                Info "No sources yet. Connect one: exakit connect"; return
+            }
+            $cells = @()
+            foreach ($s in $all) {
+                $state = $script:UiTick; if (-not $s.ready) { $state = $script:UiCross }
+                $tables = "-"; if ($null -ne $s.tables) { $tables = "" + $s.tables }
+                $c = @(("" + $s.name), ("" + $s.connector_name), ($state + " " + $s.reason), $tables)
+                for ($i = 0; $i -lt 4; $i++) { if ($c[$i].Length -gt 34) { $c[$i] = $c[$i].Substring(0, 33) + $script:UiEllipsis } }
+                $cells += , $c
+            }
+            $head = @("NAME", "CONNECTOR", "STATUS", "TABLES")
+            $w = @(0, 0, 0, 0)
+            for ($i = 0; $i -lt 4; $i++) { $w[$i] = $head[$i].Length; foreach ($c in $cells) { if ($c[$i].Length -gt $w[$i]) { $w[$i] = $c[$i].Length } } }
+            $line = { param($c) ($c[0].PadRight($w[0]) + "  " + $c[1].PadRight($w[1]) + "  " + $c[2].PadRight($w[2]) + "  " + $c[3].PadLeft($w[3])) }
+            $rows = @(); foreach ($c in $cells) { $rows += (& $line $c) }
+            Write-Host ""
+            $pick = Read-ExakitPickMenu -Rows $rows -Title "Sources" -Head (& $line $head) -Start $at -Enter "Enter to open"
+            if ($pick -le 0) { return }
+            $at = $pick
+            $back = ""; if ($screen) { $back = "Sources" }
+            if (Invoke-ExakitVsSourceMenu -Name ("" + $all[$pick - 1].name) -Back $back) { $at = 1 }
         }
-        $head = @("NAME", "CONNECTOR", "STATUS", "TABLES")
-        $w = @(0, 0, 0, 0)
-        for ($i = 0; $i -lt 4; $i++) { $w[$i] = $head[$i].Length; foreach ($c in $cells) { if ($c[$i].Length -gt $w[$i]) { $w[$i] = $c[$i].Length } } }
-        $line = { param($c) ($c[0].PadRight($w[0]) + "  " + $c[1].PadRight($w[1]) + "  " + $c[2].PadRight($w[2]) + "  " + $c[3].PadLeft($w[3])) }
-        $rows = @(); foreach ($c in $cells) { $rows += (& $line $c) }
-        Write-Host ""
-        $pick = Read-ExakitPickMenu -Rows $rows -Title "Sources" -Head (& $line $head) -Start $at -Enter "Enter to open"
-        if ($pick -le 0) { return }
-        $at = $pick
-        if (Invoke-ExakitVsSourceMenu -Name ("" + $all[$pick - 1].name)) { $at = 1 }
+    } finally {
+        if ($own) { Exit-ExakitAltScreen }
     }
 }
 
@@ -1688,6 +1833,32 @@ function Write-ExakitVsInfoCmds {
     $shown = $Text.Replace("exakit stop", $script:UiAccent + "exakit stop" + $script:UiReset).Replace("exakit start", $script:UiAccent + "exakit start" + $script:UiReset)
     if (-not $script:ExakitQuietDetail) { Write-Host ("    {0}{1}{2} {3}" -f $script:UiDim, $script:UiBullet, $script:UiReset, $shown) }
     if (Get-Command Write-ExakitLog -ErrorAction SilentlyContinue) { Write-ExakitLog "INFO" $Text }
+}
+
+# Format-ExakitVsGreen - the text with each name in the kit's green (the
+# colour Write-ExakitVsInfoCmds gives a command), where it stands as a word of
+# its own: after a space or at the start, before a space, . , ) or the end.
+# $Base is the colour the rest of the text is in (UiDim, or empty), taken up
+# again after each name. Without colour, the text as it is. Names are source
+# names (a-z, 0-9, _), never quoted. Twin of _exakit_vs_green.
+function Format-ExakitVsGreen {
+    param([string]$Text = "", [string]$Base = "", [string[]]$Names = @())
+    if (-not $script:UiAccent) { return $Text }
+    foreach ($n in @($Names)) {
+        if (-not $n) { continue }
+        $Text = [regex]::Replace($Text, '(?<=^| )' + [regex]::Escape($n) + '(?=$|[ .,)])', ($script:UiAccent + $n + $script:UiReset + $Base).Replace('$', '$$'))
+    }
+    return $Text
+}
+
+# Write-ExakitVsNameError - an error line, the names in it green
+# (Format-ExakitVsGreen); the log keeps the plain words. Twin of
+# _exakit_vs_name_error.
+function Write-ExakitVsNameError {
+    param([string]$Text, [string[]]$Names = @())
+    if ($script:UiAccent) { Write-Host ("  {0}{1}{2} {3}" -f $script:UiErr, $script:UiCross, $script:UiReset, (Format-ExakitVsGreen -Text $Text -Names $Names)) }
+    else { Write-Host ("  {0} {1}" -f $script:UiCross, $Text) -ForegroundColor Red }
+    if (Get-Command Write-ExakitLog -ErrorAction SilentlyContinue) { Write-ExakitLog "ERROR" $Text }
 }
 
 # Write-ExakitVsClockWarn - the clock's warning, a yellow ! level with the Tip
@@ -2062,6 +2233,14 @@ function Show-ExakitVsTuiPanel {
     }
     [void]$sb.Append("  " + $script:UiAccent + $script:UiBL + ($script:UiHr * $in) + $script:UiBR + $script:UiReset + "`r`n")
     $lines++
+    # The name typed made a valid one (cli.py field name): what it became,
+    # one dim line, the name green.
+    if ($Form.SavedAs) {
+        foreach ($part in @(Split-ExakitWrap -Text ("Saved as " + $Form.SavedAs + " (from " + $Form.SavedFrom + ").") -Width ($script:EvtCols - 6))) {
+            [void]$sb.Append("    " + $script:UiDim + (Format-ExakitVsGreen -Text $part -Base $script:UiDim -Names @($Form.SavedAs)) + $script:UiReset + "`r`n")
+            $lines++
+        }
+    }
     foreach ($note in @($Form.Notes)) {
         if (-not $note) { continue }
         $nm = $script:UiDim + $script:UiBullet + $script:UiReset
@@ -2081,7 +2260,8 @@ function Show-ExakitVsTuiPanel {
 }
 
 # Write-ExakitVsTuiSay - a line under the panel (a refused answer and why, or
-# with -Mark a hint), wrapped and counted. Twin of _exakit_vs_tui_say.
+# with -Mark a hint), wrapped and counted; -Names green in it
+# (Format-ExakitVsGreen). Twin of _exakit_vs_tui_say.
 # Split-ExakitVsReadWrap - a connection string shown back ("Read: <string>"),
 # as Split-ExakitWrap returns lines: whole when it fits, else broken only after
 # a separator (& ; ? /), each continuation under the string; a stretch with no
@@ -2110,13 +2290,16 @@ function Split-ExakitVsReadWrap {
 }
 
 function Write-ExakitVsTuiSay {
-    param([string]$Text, [string]$Mark = "")
+    param([string]$Text, [string]$Mark = "", [string[]]$Names = @())
     if (-not $Mark) { $Mark = $script:UiErr + $script:UiCross + $script:UiReset }
     if ($Text -like "Read: *") { $parts = @(Split-ExakitVsReadWrap -Text $Text -Width ($script:EvtCols - 8)) }
     else { $parts = @(Split-ExakitWrap -Text $Text -Width ($script:EvtCols - 8)) }
     for ($k = 0; $k -lt $parts.Count; $k++) {
-        if ($k -eq 0) { [Console]::Write("    " + $Mark + " " + $parts[$k] + "`r`n") }
-        else { [Console]::Write("      " + $parts[$k] + "`r`n") }
+        # -Names: green, once the line is wrapped (a colour code is no column).
+        $part = $parts[$k]
+        if (@($Names).Count -gt 0) { $part = Format-ExakitVsGreen -Text $part -Names $Names }
+        if ($k -eq 0) { [Console]::Write("    " + $Mark + " " + $part + "`r`n") }
+        else { [Console]::Write("      " + $part + "`r`n") }
     }
     $script:EvtOnScreen += $parts.Count
 }
@@ -2125,6 +2308,8 @@ function Write-ExakitVsTuiSay {
 # of input. A hidden one never echoes. Twin of _exakit_vs_tui_ask.
 function Read-ExakitVsTuiAnswer {
     param([string]$Plain, [string]$Colour, [switch]$Hidden)
+    # Keys typed before the question are dropped (Clear-ExakitKeyBuffer).
+    Clear-ExakitKeyBuffer
     [Console]::Write("  " + $Colour + ": ")
     if ($Hidden) {
         # Key by key, nothing echoed - the console call the menu reads with.
@@ -2169,6 +2354,8 @@ function Read-ExakitVsTuiAnswer {
 # Confirm-ExakitVsTui - y/N, counted like any line under the panel.
 function Confirm-ExakitVsTui {
     param([string]$Question)
+    # Keys typed before the question are dropped (Clear-ExakitKeyBuffer).
+    Clear-ExakitKeyBuffer
     [Console]::Write("  " + $script:UiAsk + $Question + " [y/N]" + $script:UiReset + " ")
     $a = [Console]::ReadLine()
     $script:EvtOnScreen += 1
@@ -2278,11 +2465,12 @@ function Set-ExakitVsTuiSecretFrom {
 # Read-ExakitVsLineAnswer - one line-by-line answer. With -Marks (someone is
 # answering: not --yes, --dry-run or --json) a required question ends in a red *
 # (a plain * without colour; Write-ExakitVsLegend says what it means), and an
-# empty answer to it is refused ("<label> is required") and asked again; an
-# optional one shows only its default. Without marks, it is Read-ExakitPrompt as
-# it always was. Twin of _exakit_vs_prompt.
+# empty answer to it is refused ("<label> is required", or -Empty with -EmptyNames
+# in green) and asked again; an optional one shows only its default. Without
+# marks, it is Read-ExakitPrompt as it always was. Twin of _exakit_vs_prompt.
 function Read-ExakitVsLineAnswer {
-    param([string]$Question, [string]$Default = "", [bool]$Required = $false, [bool]$Marks = $false, [string]$Label = "")
+    param([string]$Question, [string]$Default = "", [bool]$Required = $false, [bool]$Marks = $false, [string]$Label = "",
+          [string]$Empty = "", [string[]]$EmptyNames = @())
     if (-not $Marks) { return (Read-ExakitPrompt $Question $Default) }
     $mark = ""
     if ($Required) { $mark = " " + $script:UiErr + "*" + $script:UiReset }
@@ -2291,8 +2479,47 @@ function Read-ExakitVsLineAnswer {
         if (-not (Test-ExakitInteractive)) { return $Default }
         $v = "" + (Read-ExakitPrompt ($Question + $mark) $Default)
         if ($v -or -not $Required) { return $v }
+        if ($Empty) { Write-ExakitVsNameError -Text $Empty -Names $EmptyNames; continue }
         Write-Host ("  {0} {1} is required" -f $script:UiCross, $Label) -ForegroundColor Red
         Write-ExakitLog "ERROR" "$Label is required"
+    }
+}
+
+# Read-ExakitVsLineName - the source name asked line by line: what was typed
+# made a valid name by the engine (cli.py name), the name it became said in
+# one dim line when it is not what was typed ("Saved as my_db (from My-DB)."),
+# and asked again when nothing can be made of it, or when the name it became is
+# a source already (the form's refusal: only a name typed exactly takes a
+# source's record). Empty when nothing was typed: the plan then refuses it, as
+# it always did. Twin of _exakit_vs_line_name.
+function Read-ExakitVsLineName {
+    param([bool]$Marks = $false, [string]$Connector = "")
+    while ($true) {
+        $v = "" + (Read-ExakitVsLineAnswer -Question "Name (alias) for this connection (lower case, e.g. sales)" -Default "" -Required $true -Marks $Marks `
+            -Label "Name (alias) for this connection" -Empty "Give the connection a name (alias), for example sales." -EmptyNames @("sales"))
+        if (-not $v) { return "" }
+        $nameArgs = @("name", "--base64")
+        if ($Connector) { $nameArgs = @("name", $Connector, "--base64") }
+        $run = Invoke-ExakitVsEngine -Arguments $nameArgs -Secret $v
+        $res = Get-ExakitVsResultOf $run.Lines
+        if ($run.Code -eq 0 -and $null -ne $res) {
+            $name = "" + $res.value
+            if (-not $name) { return $v }
+            $v = $v.Trim()
+            if ($name -cne $v) {
+                Write-Host ("    " + $script:UiDim + (Format-ExakitVsGreen -Text ("Saved as " + $name + " (from " + $v + ").") -Base $script:UiDim -Names @($name)) + $script:UiReset)
+                if (Get-Command Write-ExakitLog -ErrorAction SilentlyContinue) { Write-ExakitLog "INFO" ("Saved as " + $name + " (from " + $v + ").") }
+            }
+            return $name
+        }
+        $why = (@($run.Lines) | Where-Object { $_ -like "FAIL *" } | Select-Object -First 1)
+        # The engine could not run: the name as typed, the plan says the rest.
+        if (-not $why) { return $v }
+        $names = (@($run.Lines) | Where-Object { $_ -like "NAMES *" } | Select-Object -First 1)
+        if ($names) { $names = @($names.Substring(6).Split(" ") | Where-Object { $_ }) } else { $names = @() }
+        Write-ExakitVsNameError -Text $why.Substring(5) -Names $names
+        # Nobody to ask again (no terminal): the plan refuses it.
+        if (-not (Test-ExakitInteractive)) { return $v }
     }
 }
 
@@ -2386,6 +2613,8 @@ function Read-ExakitVsTuiRadio {
     if ($Guide) { $keys += " " + $script:UiMidDot + " ? guide" }
     $e = $script:UiEsc
     $drawn = 0; $code = 0; $value = ""
+    # Only keys pressed once the question is up answer it (Clear-ExakitKeyBuffer).
+    Clear-ExakitKeyBuffer
     while ($true) {
         $lines = New-Object System.Collections.Generic.List[string]
         [void]$lines.Add("  " + $script:UiAsk + "?" + $script:UiReset + " " + $script:UiBold + (& $fit $Question 4) + $script:UiReset)
@@ -2499,8 +2728,10 @@ function Read-ExakitVsTuiField {
         }
         $v = $a
         if (-not $v) { $v = $def }
-        if ($v -like "~*") { $v = $HOME + $v.Substring(1) }
+        # A path's ~ is the home folder; a name's is a character to fix.
+        if ($f.Kind -ne "source-name" -and $v -like "~*") { $v = $HOME + $v.Substring(1) }
         if (-not $v) {
+            if ($f.Kind -eq "source-name") { Write-ExakitVsTuiSay "Give the connection a name (alias), for example sales." -Names @("sales"); continue }
             if ($f.Req) { Write-ExakitVsTuiSay ("{0} is required" -f $f.LabelFull); continue }
             $f.Val = ""
             break
@@ -2520,17 +2751,37 @@ function Read-ExakitVsTuiField {
         }
         $check = Invoke-ExakitVsEngine -Arguments $fieldArgs -Secret $v
         if ($check.Code -eq 0) {
+            $typed = $v
             $res = Get-ExakitVsResultOf $check.Lines
             if ($null -ne $res) { $v = "" + $res.value }
-            if ($f.Kind -eq "source-name" -and (@($Form.Taken) -contains $v)) {
-                Write-ExakitVsTuiSay "$v is already the name of another source in this list"; continue
+            if ($f.Kind -eq "source-name") {
+                # The engine made it a valid name (My-DB is my_db): taken as
+                # that, checked against this list as that, and shown.
+                if (@($Form.Taken) -contains $v) {
+                    Write-ExakitVsTuiSay "$v is already the name of another source in this list. Choose another name." -Names @($v); continue
+                }
+                # Enter on the name already given keeps what was said about it.
+                if ($a) {
+                    $Form.SavedAs = ""; $Form.SavedFrom = ""
+                    $typed = $typed.Trim()
+                    if ($v -cne $typed) { $Form.SavedAs = $v; $Form.SavedFrom = $typed }
+                }
+            }
+            # What the engine says of the answer, if anything (a MongoDB URI
+            # kept without its user and password): it stays under the panel
+            # while the form is open, once.
+            if ($null -ne $res -and $res.PSObject.Properties["note"] -and $res.note) {
+                $noteLine = "INFO " + $res.note
+                if (@($Form.Notes) -notcontains $noteLine) { $Form.Notes = @(@($Form.Notes) + @($noteLine)) }
             }
             $f.Val = $v
             break
         }
         $why = (@($check.Lines) | Where-Object { $_ -like "FAIL *" } | Select-Object -First 1)
         if ($why) { $why = $why.Substring(5) } else { $why = "that value was refused" }
-        Write-ExakitVsTuiSay $why
+        $names = (@($check.Lines) | Where-Object { $_ -like "NAMES *" } | Select-Object -First 1)
+        if ($names) { $names = @($names.Substring(6).Split(" ") | Where-Object { $_ }) } else { $names = @() }
+        Write-ExakitVsTuiSay $why -Names $names
     }
     $f.Done = $true
     # Changed by hand, it is no longer what the connection string said.
@@ -2848,7 +3099,9 @@ function Find-ExakitVsTuiNamed {
             if ($f.Kind -eq "source-name") { $word = "source name" }
             if ($pass -eq "label") { $word = "" + $f.LabelFull }
             if (-not $word) { continue }
-            if ([regex]::IsMatch($Text, '(?<![A-Za-z0-9_])' + [regex]::Escape($word) + '(?![A-Za-z0-9_])', $options)) { $hits += $i }
+            # A name given with --name that is not one (sources.name_refusal) is the source name's too.
+            $refusedName = ($pass -eq "name" -and $f.Kind -eq "source-name" -and [regex]::IsMatch($Text, ' is not a valid name\. Use [a-z0-9_]+\.$|^Use at least one letter or digit'))
+            if ($refusedName -or [regex]::IsMatch($Text, '(?<![A-Za-z0-9_])' + [regex]::Escape($word) + '(?![A-Za-z0-9_])', $options)) { $hits += $i }
         }
         if ($hits.Count -gt 0) { break }
     }
@@ -2982,7 +3235,8 @@ function Invoke-ExakitVsTuiForm {
         $f.Label = Format-ExakitVsTuiShort $f.Label $w
     }
     $form = @{ Title = ("{0} of {1} {2} {3}" -f $Pos, $Total, $script:UiMidDot, $doc.name); Fields = $fields; LW = $lw
-               Connector = $Connector; Taken = @($Taken); Notes = @(); PwFile = $PasswordFile; Refused = $false }
+               Connector = $Connector; Taken = @($Taken); Notes = @(); PwFile = $PasswordFile; Refused = $false
+               SavedAs = ""; SavedFrom = "" }
     $pwFile = $PasswordFile
     # A credential --url's string held answers this form's, unless
     # --password-file gives it.
@@ -3247,7 +3501,7 @@ function Invoke-ExakitVsTuiRun {
     if ($live) { Stop-ExakitTable -Table $Table } else { Show-ExakitTable -Table $Table -Cursor 0 }
     # Keys pressed while it ran are not kept: an impatient Enter must not answer
     # the next question.
-    try { while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) } } catch { }
+    Clear-ExakitKeyBuffer
 }
 
 # Invoke-ExakitVsTui - the whole terminal flow; returns the connect's exit code.

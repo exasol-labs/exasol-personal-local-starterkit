@@ -5,6 +5,7 @@
     cli.py [context] inputs     CONNECTOR [--set KEY=VALUE ...]   (a connector with settings: the
                                 settings chosen so far, e.g. --set catalog=unity --set files=azure)
     cli.py [context] field      CONNECTOR INPUT [--set KEY=VALUE ...] [--base64]   (the value on standard input)
+    cli.py [context] name       [--base64]   (a typed source name on standard input, made a valid one)
     cli.py [context] paste      CONNECTOR [--base64] [--secret-out FILE | --credential-given] [--as INPUT]
                                 (a connection string on standard input)
     cli.py [context] draft      CONNECTOR --name N [--set KEY=VALUE ...] --secret-stdin
@@ -126,6 +127,13 @@ def parse(argv):
     cmd.add_argument("connector")
     cmd.add_argument("input")
     cmd.add_argument("--set", action="append", default=[], metavar="KEY=VALUE")
+    cmd.add_argument("--base64", action="store_true")
+    # A name typed at a terminal (the line-by-line connect), made a valid
+    # one (sources.fixed_name): the value on standard input, as field takes it.
+    # With the connector, a name the fix changed that is a source already is
+    # refused as the form refuses it (name_taken); a name typed exactly is not.
+    cmd = sub.add_parser("name")
+    cmd.add_argument("connector", nargs="?", default="")
     cmd.add_argument("--base64", action="store_true")
     cmd = sub.add_parser("paste")
     cmd.add_argument("connector")
@@ -414,6 +422,48 @@ def recorded_settings(args, connector_id, connector):
     return dict((key, values[key]) for key in connector["settings"] if values.get(key))
 
 
+# Said under the form's panel once a MongoDB URI was kept without its
+# user:password@ (form_answer), until the form closes.
+URI_USER_TAKEN_OUT = "The user and password were taken out of the URI. Give them below."
+
+
+def typed_name(raw):
+    """A name typed at a terminal, made a valid one (sources.fixed_name):
+    {"value": the name, "typed": what was typed, trimmed, "changed": whether
+    they differ}. Refused only when nothing was typed, or nothing usable."""
+    typed = raw.strip()
+    if not typed:
+        raise planner.PlanError("Give the connection a name (alias), for example %s." % sources.NAME_EXAMPLE,
+                                names=[sources.NAME_EXAMPLE])
+    name = sources.fixed_name(typed)
+    if not name:
+        raise planner.PlanError(sources.no_usable_name(), names=[sources.NAME_EXAMPLE])
+    return {"value": name, "typed": typed, "changed": name != typed}
+
+
+def name_taken(store, name, connector_id):
+    """Refuse a name that is a source already, in the form's words: the form
+    makes new sources, and so does a line-by-line name the fix changed."""
+    if store.exists(name):
+        current = store.config(name)
+        taken = "A source named %s already exists (%s)." % (name, current["connector"])
+        fix = "Choose another name, or remove it first with exakit source remove %s." % name
+        if current["connector"] == connector_id and store.status(name).get("status") == "disconnected":
+            # The form makes new sources, every input at its default and
+            # never at the record's; a disconnected one is connected again
+            # by name alone, the line-by-line connect taking its record.
+            taken = "A source named %s already exists (%s) and is disconnected." % (name, current["connector"])
+            fix = ("Choose another name, or reconnect it with the inputs it was connected with: exakit "
+                   "connect %s --name %s." % (connector_id, name))
+        elif current["connector"] == connector_id:
+            # The form makes new sources; a connected one moves with
+            # the line-by-line connect, its inputs as recorded.
+            fix += (" To point it at a new address instead, run exakit connect %s --name %s --set "
+                    "<input>=<new value>." % (connector_id, name))
+        raise planner.PlanError(taken, code=lifecycle.EXIT["conflict"], remedy=fix,
+                                said="%s %s" % (taken, fix), names=[name])
+
+
 def form_answer(args):
     """The terminal form's two questions, answered without the database.
 
@@ -422,7 +472,15 @@ def form_answer(args):
     field: is one answer right? The value comes on standard input, not as an
     argument, for the reason a secret does: a value pasted into the wrong field
     is still not shown to every local user. The answer is the stored value, or
-    a PlanError in the words a scripted connect would get for the same value."""
+    a PlanError in the words a scripted connect would get for the same value.
+
+    Two answers differ from a scripted connect's. The source name, typed, is
+    made a valid name (typed_name), which a scripted --name is not. And a MongoDB URI with
+    user:password@ in it (Atlas's string, copied as it is) is kept without
+    them, and nothing of what was cut is used - neither the user nor the
+    password, a placeholder such as <db_username> or a real one. The form asks
+    for both as usual, and the answer's "note" says so under the panel. A
+    command line's --url or --set uri= reads them instead (paste.py)."""
     defs = planner.Definitions(args.defs)
     connector_id = defs.resolve(args.connector)
     connector = defs.connector(connector_id)
@@ -467,31 +525,12 @@ def form_answer(args):
         return answer
     raw = read_value(args)
     if args.input == "name":
-        if not sources.NAME.match(raw):
-            raise planner.PlanError("the source name must be lower case letters, digits and _ (start with a letter, "
-                                    "at most 40), e.g. sales")
-        store = sources.Store(args.kit_home)
-        if store.exists(raw):
-            current = store.config(raw)
-            taken = "a source named %s already exists (%s)" % (raw, current["connector"])
-            fix = "choose another name or remove it first: exakit source remove %s" % raw
-            if current["connector"] == connector_id and store.status(raw).get("status") == "disconnected":
-                # The form makes new sources, every input at its default and
-                # never at the record's; a disconnected one is connected again
-                # by name alone, the line-by-line connect taking its record.
-                taken = "A source named %s already exists (%s) and is disconnected" % (raw, current["connector"])
-                fix = ("Choose another name, or reconnect it with the inputs it was connected with: exakit "
-                       "connect %s --name %s" % (connector_id, raw))
-                raise planner.PlanError(taken, code=lifecycle.EXIT["conflict"], remedy=fix,
-                                        said="%s. %s" % (taken, fix))
-            elif current["connector"] == connector_id:
-                # The form makes new sources; a connected one moves with
-                # the line-by-line connect, its inputs as recorded.
-                fix += ("; to point it at a new address instead: exakit connect %s --name %s --set "
-                        "<input>=<new value>" % (connector_id, raw))
-            raise planner.PlanError(taken, code=lifecycle.EXIT["conflict"], remedy=fix,
-                                    said="%s; %s" % (taken, fix))
-        return {"value": raw}
+        # Typed at the form: made a valid name and taken (the form shows what
+        # it became); refused only when nothing can be made of it, or when the
+        # name it became is a source already.
+        answer = typed_name(raw)
+        name_taken(sources.Store(args.kit_home), answer["value"], connector_id)
+        return answer
     spec = next((s for s in connector["inputs"] if s["name"] == args.input), None)
     if spec is None or spec["kind"] in ("secret", "secret-file"):
         raise planner.PlanError("%s is not an input of %s that the form checks" % (args.input, connector_id))
@@ -508,9 +547,14 @@ def form_answer(args):
             raise planner.PlanError("%s is required (%s)" % (spec["name"], spec.get("label", spec["name"])))
         else:
             return {"value": ""}
+    taken_out = False
+    if spec["kind"] == "mongodb-uri":
+        raw, taken_out = planner.mongo_without_userinfo(raw)
     value, problem = planner.check_value(spec, raw)
     if problem:
         raise planner.PlanError(problem)
+    if taken_out:
+        return {"value": value, "note": URI_USER_TAKEN_OUT}
     return {"value": value}
 
 
@@ -523,9 +567,9 @@ def draft_answer(args, secret):
     connector = defs.connector(connector_id)
     if not lifecycle.Engine.drafts(connector):
         raise planner.PlanError("%s takes no mapping to draft" % connector_id)
-    if not sources.NAME.match(args.name):
-        raise planner.PlanError("the source name must be lower case letters, digits and _ (start with a letter, "
-                                "at most 40), e.g. sales")
+    refusal = sources.name_refusal(args.name)
+    if refusal:
+        raise planner.PlanError(refusal)
     store = sources.Store(args.kit_home)
     if store.exists(args.name):
         raise planner.PlanError("a source named %s already exists; its mapping is staged already" % args.name,
@@ -585,6 +629,11 @@ def main(argv=None):
             raise planner.PlanError("name a command (see the module docstring)")
         if args.command in ("inputs", "field"):
             result = form_answer(args)
+        elif args.command == "name":
+            result = typed_name(read_value(args))
+            if args.connector and result["changed"]:
+                name_taken(sources.Store(args.kit_home), result["value"],
+                           planner.Definitions(args.defs).resolve(args.connector))
         elif args.command == "paste":
             result = paste_answer(args, emit, log)
         elif args.command == "draft":
@@ -659,6 +708,10 @@ def main(argv=None):
                 result = engine.remove(args.name, args.dry_run)
     except planner.PlanError as error:
         emit("FAIL", error.said)
+        if error.names and not args.json:
+            # The names in that line, for the terminal to show them in green
+            # (never coloured here: the log and --json stay plain text).
+            out.write("NAMES %s\n" % " ".join(error.names))
         if error.choices:
             emit("INFO", "choices: %s" % ", ".join(error.choices))
         result, code = dict(failure(error, error.code, None, error.remedy, error.command),

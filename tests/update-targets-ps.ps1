@@ -335,7 +335,7 @@ Write-Host "== a component the kit did not install is updated through its owner,
 # runs. The owner commands are stand-ins that record their argv, so no real winget, scoop, pipx, uv or pip is
 # reached. Twin of the same checks in update-command-surface.sh.
 & {
-    foreach ($fnName in @("Write-ExakitPreservedComponent", "Resolve-ExakitLinkTarget", "Test-ExakitPathUnder", "Get-ExakitForeignOwner", "Update-ExakitForeignComponent")) {
+    foreach ($fnName in @("Write-ExakitPreservedComponent", "Resolve-ExakitLinkTarget", "Test-ExakitPathUnder", "Get-ExakitForeignOwner", "Update-ExakitForeignComponent", "Invoke-ExakitForeignRun", "Test-ExakitFolderWritable", "Get-ExakitSha256")) {
         $fnAst = $cmpAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $fnName }, $true)
         Invoke-Expression $fnAst.Extent.Text
     }
@@ -424,11 +424,88 @@ Write-Host "== a component the kit did not install is updated through its owner,
     Own "pyexasol" "2.3.0"
     Check "a Python the user cannot write to is kept, and nothing runs" "|pyexasol|skipped|2.3.0|2.4.1||kept as it is: the kit cannot update it safely in that Python environment. Update it the way you installed it" (($script:ownerCalls -join ";") + "|" + ($script:notes -join ";"))
 
-    $script:fv["exapump"] = "0.13.0"
-    Reset-Run
-    Invoke-ExakitUpdateRun -Target "exapump" -Components @("exapump")
-    Check "a user exapump keeps the line it always had" "True|exapump|skipped|0.13.0|0.13.8||kept as it is: the kit did not install it, or has no record that it did" `
-        ("" + ($script:log -contains "info:Leaving exapump as it is (the kit did not install it, or has no record that it did).") + "|" + ($script:notes -join ";"))
+    # A user's own exapump (0.3.2): updated through its owner, never removed and never moved. scoop: scoop update
+    # exapump. cargo: the release tag built from its repository (exapump is not on crates.io). A plain file in a
+    # folder the user can write to: replaced where it is by the kit's verified download, still the user's. A
+    # folder only an administrator can change: kept, with the command to run as administrator. Newer: kept. Twin
+    # of the exapump checks in update-command-surface.sh.
+    & {
+        $pumpAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $repo "setup/lib/exapump.ps1"), [ref]$null, [ref]$null)
+        Invoke-Expression ($pumpAst.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq "Update-ExapumpInPlace" }, $true)).Extent.Text
+        $script:ExapumpRepo = "exasol-labs/exapump"
+        $script:ExapumpVersion = "0.14.2"
+        $release = Join-Path $ownRoot "release.exe"
+        Set-Content -LiteralPath $release -Value "exapump 0.14.2"
+        $script:pumpAt = ""
+        $script:badDigest = $false
+        function Read-PumpVersion([string]$Path) {
+            if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { return "" }
+            $text = "" + (Get-Content -LiteralPath $Path -Raw)
+            if ($text -match 'exapump (\d+\.\d+\.\d+)') { return $Matches[1] }
+            return ""
+        }
+        function Get-ExakitManifestValue([string]$Key) { if ($Key -eq "components.exapump.path") { return $script:pumpAt } return "" }
+        function Set-ExakitManifestValue([string]$Key, $Value) { [void]$script:log.Add("manifest:$Key=$Value") }
+        function Get-ExakitComponentCurrent([string]$Name) { if ($Name -eq "exapump") { return (Read-PumpVersion $script:pumpAt) } return $script:fv[$Name] }
+        function Get-ExakitProbedVersion { param([string]$Command, [string[]]$Arguments) return (Read-PumpVersion $Command) }
+        function Get-ExapumpAssetName { return "exapump-$($script:ExapumpVersion)-windows-x86_64.exe" }
+        function Get-ExapumpExpectedSha256([string]$AssetName) { if ($script:badDigest) { return ("0" * 64) } return (Get-ExakitSha256 $release) }
+        function Get-ExakitFile { param([string]$Url, [string]$Dest, [switch]$Soft)
+            [void]$script:ownerCalls.Add("download $Url"); Copy-Item -Force -LiteralPath $release -Destination $Dest; return $true }
+        function cargo { }
+        function Invoke-ExakitLogged { param([string]$Cmd, [Parameter(ValueFromRemainingArguments)]$CmdArgs)
+            [void]$script:ownerCalls.Add("$Cmd $($CmdArgs -join ' ')")
+            Set-Content -LiteralPath $script:pumpAt -Value "exapump 0.14.2"
+            return 0 }
+        function Get-ExakitComponentAvailable([string]$Name) { return "0.14.2" }
+        function Pump([string]$Installed) {
+            Reset-Run
+            $script:ownerCalls.Clear()
+            Set-Content -LiteralPath $script:pumpAt -Value "exapump $Installed"
+            Invoke-ExakitUpdateRun -Target "exapump" -Components @("exapump")
+        }
+        $cargoWas = $env:CARGO_HOME; $scoopWas = $env:SCOOP
+        $env:CARGO_HOME = Join-Path $ownRoot ".cargo"; $env:SCOOP = $null
+        try {
+            $script:pumpAt = Join-Path $ownRoot ".local\bin\exapump.exe"
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $script:pumpAt) | Out-Null
+            Pump "0.9.1"
+            Check "a plain exapump in a folder the user can write to is replaced where it is, with the verified download" `
+                "download https://github.com/exasol-labs/exapump/releases/download/v0.14.2/exapump-0.14.2-windows-x86_64.exe|$(Get-ExakitSha256 $release)" `
+                (($script:ownerCalls -join ";") + "|" + (Get-ExakitSha256 $script:pumpAt))
+            Check "...the screen says so in plain sentences" "True|True" `
+                ("" + ($script:log -contains "info:exapump in $(Split-Path -Parent $script:pumpAt) was not installed by the kit. Updating it where it is with the kit's verified download of exapump 0.14.2.") + "|" + ($script:log -contains "ok:exapump updated to 0.14.2 (the kit's verified download)"))
+            Check "...the --json row is updated, and names where" "exapump|updated|0.9.1|0.14.2||updated where it is with the kit's verified download: $($script:pumpAt)" ($script:notes -join ";")
+            Check "...only the version is recorded: no temporary file, nothing in the kit's bin folder" "True|exapump.exe" `
+                ("" + ($script:log -contains "manifest:components.exapump.version=0.14.2") + "|" + ((Get-ChildItem -Force -LiteralPath (Split-Path -Parent $script:pumpAt) | ForEach-Object { $_.Name }) -join ","))
+            $script:badDigest = $true
+            Pump "0.9.1"
+            Check "a download that does not match the pinned digest changes nothing" "0.9.1|exapump.exe|True" `
+                ((Read-PumpVersion $script:pumpAt) + "|" + ((Get-ChildItem -Force -LiteralPath (Split-Path -Parent $script:pumpAt) | ForEach-Object { $_.Name }) -join ",") + "|" + ($script:log -contains "warn:Updating exapump with the kit's verified download did not work, so exapump 0.9.1 stays as it is. Run it yourself: exakit update exapump"))
+            $script:badDigest = $false
+            Pump "0.15.0"
+            Check "an exapump newer than the tested one runs nothing and is never moved back" "|exapump|ahead|0.15.0|0.14.2||" (($script:ownerCalls -join ";") + "|" + ($script:notes -join ";"))
+            & {
+                function Test-ExakitFolderWritable([string]$Folder) { return $false }
+                Pump "0.9.1"
+                Check "an exapump in a folder only an administrator can change is untouched, with the command as the remedy" `
+                    "|0.9.1|True|exapump|skipped|0.9.1|0.14.2|exakit update exapump|kept as it is: only an administrator can change the folder it is in. Run the remedy yourself" `
+                    (($script:ownerCalls -join ";") + "|" + (Read-PumpVersion $script:pumpAt) + "|" + ($script:log -contains "info:Leaving exapump 0.9.1 as it is. Only an administrator can change $(Split-Path -Parent $script:pumpAt), so update it from a PowerShell window opened as administrator with: exakit update exapump") + "|" + ($script:notes -join ";"))
+            }
+
+            $script:pumpAt = Join-Path $ownRoot ".cargo\bin\exapump.exe"
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $script:pumpAt) | Out-Null
+            Pump "0.9.1"
+            Check "a cargo exapump is rebuilt from the tested release tag" "cargo install --git https://github.com/exasol-labs/exapump --tag v0.14.2 --locked --force exapump|True" `
+                (($script:ownerCalls -join ";") + "|" + ($script:log -contains "ok:exapump updated to 0.14.2 (cargo)"))
+
+            $script:pumpAt = Join-Path $ownRoot "scoop\apps\exapump\current\exapump.exe"
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $script:pumpAt) | Out-Null
+            Pump "0.9.1"
+            Check "a scoop exapump is updated with scoop update exapump" "scoop update exapump|exapump|updated|0.9.1|0.14.2||updated through its owner, scoop: scoop update exapump" `
+                (($script:ownerCalls -join ";") + "|" + ($script:notes -join ";"))
+        } finally { $env:CARGO_HOME = $cargoWas; $env:SCOOP = $scoopWas }
+    }
     $env:LOCALAPPDATA = $localWas; $env:APPDATA = $appWas; $env:XDG_CONFIG_HOME = $xdgWas
     Remove-Item -Recurse -Force -LiteralPath $ownRoot -ErrorAction SilentlyContinue
 }

@@ -110,6 +110,34 @@ try {
     Install-PersonalLauncher
     Check 'S3 transfer failure downloads ZIP and checksum' 2 $script:githubCalls
     Check 'verified fallback installed' 'github-bin' (Get-Content $script:PersonalBinPath -Raw)
+
+    # The spinner line while the launcher downloads (tests/personal-s3.sh
+    # replays it on a terminal): the words of each phase, the size forms, and
+    # the live label gone once the download is over, however it ended.
+    $mid = [string][char]0x00B7
+    Check 'size, total and speed' "Downloading Exasol launcher v2.5.0 $mid 96 / 227 MB $mid 11.2 MB/s" (Get-ExakitLiveText "Downloading Exasol launcher v2.5.0" 96400000 227401034 112 $mid)
+    Check '...no total known' "D $mid 96 MB $mid 11.2 MB/s" (Get-ExakitLiveText "D" 96400000 $null 112 $mid)
+    Check '...no speed yet' "D $mid 96 / 227 MB" (Get-ExakitLiveText "D" 96400000 227401034 $null $mid)
+    Check '...decimal megabytes, rounded, and tenths' "D $mid 0 / 1 MB $mid 0.5 MB/s" (Get-ExakitLiveText "D" 499999 500000 5 $mid)
+    $script:phases = @()
+    function Start-ExakitSpinner([string]$Label) {
+        $say = "-"
+        if ($null -ne $script:UiSpinLive) { $say = "" + $script:UiSpinLive.Say + "|" + $script:UiSpinLive.Base }
+        $script:phases += $say
+    }
+    function Stop-ExakitSpinner { }
+    $script:mode = 'success'
+    Install-PersonalLauncher
+    Check 'S3: the download, then verifying checksum, under the live label' "|Downloading Exasol launcher v2.3.0,verifying checksum|Downloading Exasol launcher v2.3.0" ($script:phases -join ",")
+    Check '...the live label ends with it' $true ($null -eq $script:UiSpinLive)
+    $script:phases = @()
+    $script:mode = 'fail'
+    Install-PersonalLauncher
+    Check 'GitHub: the archive, the checksums file, the hash, then extracting' "|Downloading Exasol launcher v2.3.0,|Downloading Exasol launcher v2.3.0,verifying checksum|Downloading Exasol launcher v2.3.0,verifying checksum|Downloading Exasol launcher v2.3.0,extracting|Downloading Exasol launcher v2.3.0" ($script:phases -join ",")
+    Check '...the live label ends with it' $true ($null -eq $script:UiSpinLive)
+    $script:mode = 'mismatch'
+    try { Install-PersonalLauncher } catch { }
+    Check '...and with a refused download too' $true ($null -eq $script:UiSpinLive)
 } finally {
     Remove-Item -Recurse -Force $work -ErrorAction SilentlyContinue
 }

@@ -55,7 +55,7 @@ exakit status                                       # Status: running
 
 Any SQL client (DBeaver, for example) connects with host `127.0.0.1`, user `sys` and the port shown by `exakit info`. The kit's database gets its own port: 8563, or the next free port when another Exasol uses it. `exakit info` also shows where the password is stored.
 
-`exakit status` reports on the kit's database, `starter-kit-local`. Typed by hand, `exasol status` looks at the launcher's `default` deployment instead. The launcher's own view of the kit's database is `exakit exasol status -d starter-kit-local`.
+`exakit status` reports on the kit's database, `starter-kit-local`. Typed by hand, `exasol status` looks at the launcher's `default` deployment instead. The launcher's own view of the kit's database is `exakit exasol status`.
 
 ## Load data
 

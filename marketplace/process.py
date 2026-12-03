@@ -37,6 +37,108 @@ def _command(pid: int) -> str:
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
+def split_windows_command(text: str) -> list[str]:
+    """A Windows command line split into argv as the C runtime does: the program name runs to the next quote when
+    it starts with one, else to the first blank. After it, 2n backslashes before a quote are n backslashes and the
+    quote opens or closes a quoted part, 2n+1 are n and a literal quote, a doubled quote inside a quoted part is one
+    literal quote, and other backslashes are themselves."""
+    argv: list[str] = []
+    i, n = 0, len(text)
+    while i < n and text[i] in " \t":
+        i += 1
+    if i >= n:
+        return argv
+    if text[i] == '"':
+        end = text.find('"', i + 1)
+        end = n if end < 0 else end
+        argv.append(text[i + 1:end])
+        i = end + 1
+    else:
+        start = i
+        while i < n and text[i] not in " \t":
+            i += 1
+        argv.append(text[start:i])
+    while True:
+        while i < n and text[i] in " \t":
+            i += 1
+        if i >= n:
+            return argv
+        word: list[str] = []
+        quoted = False
+        while i < n and (quoted or text[i] not in " \t"):
+            char = text[i]
+            if char == "\\":
+                start = i
+                while i < n and text[i] == "\\":
+                    i += 1
+                count = i - start
+                if i < n and text[i] == '"':
+                    word.append("\\" * (count // 2))
+                    if count % 2:
+                        word.append('"')
+                        i += 1
+                else:
+                    word.append("\\" * count)
+            elif char == '"':
+                if quoted and i + 1 < n and text[i + 1] == '"':
+                    word.append('"')
+                    i += 2
+                else:
+                    quoted = not quoted
+                    i += 1
+            else:
+                word.append(char)
+                i += 1
+        argv.append("".join(word))
+
+
+def _darwin_argv(pid: int) -> list[str] | None:
+    """The argv the macOS kernel keeps for a process (sysctl KERN_PROCARGS2: argc, the exec path, NUL padding, then
+    argc NUL-ended words). None when it cannot be read: another user's process, a process gone, or no ctypes."""
+    try:
+        import ctypes
+        import ctypes.util
+        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.dylib", use_errno=True)
+        mib = (ctypes.c_int * 3)(1, 49, pid)                # CTL_KERN, KERN_PROCARGS2
+        size = ctypes.c_size_t(0)
+        if libc.sysctl(mib, 3, None, ctypes.byref(size), None, 0) != 0 or size.value < 4:
+            return None
+        buffer = ctypes.create_string_buffer(size.value)
+        if libc.sysctl(mib, 3, buffer, ctypes.byref(size), None, 0) != 0:
+            return None
+    except (ImportError, OSError, AttributeError, ValueError):
+        return None
+    raw = buffer.raw[:size.value]
+    argc = int.from_bytes(raw[:4], sys.byteorder)
+    at = raw.find(b"\0", 4)                                 # the end of the exec path
+    if at < 0:
+        return None
+    while at < len(raw) and raw[at] == 0:
+        at += 1
+    words = raw[at:].split(b"\0")
+    if argc <= 0 or len(words) < argc:
+        return None
+    return [word.decode("utf-8", "replace") for word in words[:argc]]
+
+
+def command_argv(pid: int) -> list[str] | None:
+    """A process's argv word for word, not its command line joined with spaces (a path with a space in it is one
+    word): /proc/<pid>/cmdline on Linux, the kernel's copy on macOS, the command line split as the C runtime does on
+    Windows. None when it cannot be read."""
+    if sys.platform == "win32":
+        command = _command(pid)
+        return split_windows_command(command) if command else None
+    if sys.platform == "darwin":
+        return _darwin_argv(pid)
+    try:
+        raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+    except OSError:
+        return None
+    if not raw:
+        return None
+    return [word.decode("utf-8", "replace") for word in raw.rstrip(b"\0").split(b"\0")]
+
+
 _WINDOWS_LISTENING: set[int] | None = None
 
 # The foreign address netstat prints for a listening socket: no peer yet. A connection always has a real one there.

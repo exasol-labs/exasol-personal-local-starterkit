@@ -65,10 +65,10 @@
     },
     {
       "command": "exakit exasol mcp status",
-      "options": "-d starter-kit-local [--json]",
+      "options": "[--json]",
       "summary": "The launcher's own account of the server: serving or not, and why.",
       "examples": [
-        "exakit exasol mcp status -d starter-kit-local"
+        "exakit exasol mcp status"
       ]
     }
   ],

@@ -728,21 +728,171 @@ check "a Python the user cannot write to is kept, and nothing runs" \
     "$(cat "$_UCS_S/calls")|$(_ucs_row "$_ucs_out")"
 rm -rf "$_UCS_S"
 
+# A user's own exapump (0.3.2): updated through its owner like uv and pyexasol,
+# never removed and never moved. Homebrew: brew upgrade exapump. cargo: the
+# release tag built from its repository (exapump is not on crates.io). A plain
+# file in a folder the user can write to (upstream install.sh's ~/.local/bin):
+# replaced where it is by the kit's verified download, still the user's. A
+# folder only an administrator can change: kept, with the command to run.
+# Newer than the tested version: kept. brew, cargo and the download are stubs
+# that record what they were asked; no real network is reached. Twin: the
+# exapump checks in tests/update-targets-ps.ps1.
+_ucs_pump_sandbox() { # _ucs_pump_sandbox <where> -> $_UCS_S with an exapump at $_UCS_S/<where>/exapump
+    _ucs_sandbox
+    _UCS_PUMP="$_UCS_S/$1/exapump"
+    mkdir -p "$(dirname "$_UCS_PUMP")"
+    cat > "$_UCS_PUMP" <<PUMPSTUB
+#!/bin/sh
+echo "exapump \$(cat "$_UCS_S/pumpver")"
+PUMPSTUB
+    chmod +x "$_UCS_PUMP"
+    echo 0.9.1 > "$_UCS_S/pumpver"
+    # The release the kit downloads: a different file, answering the tested version.
+    printf '#!/bin/sh\necho "exapump 0.14.2"\n' > "$_UCS_S/release"
+    printf '{"kit":{"version":"0.3.1"},"components":{"exapump":{"path":"%s","version":"0.9.1","ownership":"user","ownership_path":"%s"}}}\n' \
+        "$_UCS_PUMP" "$_UCS_PUMP" > "$_UCS_S/kit/manifest.json"
+    cat > "$_UCS_S/bin/brew" <<BREWSTUB
+#!/bin/sh
+case "\$1" in
+  --prefix) echo "$_UCS_S/brew" ;;
+  list) [ -f "$_UCS_S/brew-owns" ] ;;
+  *) echo "brew \$*" >> "$_UCS_S/calls"; echo 0.14.2 > "$_UCS_S/pumpver" ;;
+esac
+BREWSTUB
+    printf '#!/bin/sh\necho "cargo $*" >> "%s/calls"\necho 0.14.2 > "%s/pumpver"\n' "$_UCS_S" "$_UCS_S" > "$_UCS_S/bin/cargo"
+    chmod +x "$_UCS_S/bin/brew" "$_UCS_S/bin/cargo"
+}
+_ucs_pump() { # _ucs_pump [--json] -> output of exakit update exapump
+    env -u EXAKIT_UV_BIN -u EXAKIT_EXAPUMP_BIN HOME="$_UCS_S" EXAKIT_HOME="$_UCS_S/kit" EXAKIT_BIN_DIR="$_UCS_S/kitbin" \
+        CARGO_HOME="$_UCS_S/.cargo" PATH="$_UCS_S/bin:/usr/bin:/bin" UCS_S="$_UCS_S" EXAKIT_LOG_FILE="$_UCS_S/log" bash -c '
+. "'"$ROOT"'/setup/lib/common.sh" 2>/dev/null
+. "'"$ROOT"'/setup/lib/detect.sh"
+. "'"$ROOT"'/setup/lib/exapump.sh"
+exakit_print_versions_source_line() { :; }
+exakit_versions_update_cache() { :; }
+exakit_update_targets() { printf "%s\n" exapump; }
+exakit_component_supported() { return 0; }
+exakit_component_min_kit() { return 1; }
+exakit_component_available() { echo 0.14.2; }
+exakit_update_component() { echo "KIT UPDATER RAN for $1"; return 0; }
+# The pinned digest of the release, as versions.json would carry it, and its download.
+exapump_expected_sha256() { [ -f "$UCS_S/bad-digest" ] && { echo 0000; return 0; }; sha256_of "$UCS_S/release"; }
+fetch() { echo "download $1" >> "$UCS_S/calls"; cp "$UCS_S/release" "$2"; }
+exakit_update "$@"' _ "$@" 2>&1
+}
+_ucs_sha() { shasum -a 256 "$1" 2>/dev/null | awk '{print $1}'; }
+_json_range='/^{/,$p'      # assigned first: bash 3.2
+case "$(uname -s)" in Darwin) _ucs_os=macos ;; *) _ucs_os=linux ;; esac
+case "$(uname -m)" in arm64|aarch64) _ucs_arch=aarch64 ;; *) _ucs_arch=x86_64 ;; esac
+_ucs_has() { # _ucs_has <haystack> <needle> -> yes|no
+    case "$1" in *"$2"*) echo yes ;; *) echo no ;; esac
+}
+
+_ucs_pump_sandbox brew/bin; : > "$_UCS_S/brew-owns"
+_ucs_out="$(_ucs_pump)"; _ucs_rc=$?
+check "a Homebrew exapump behind the tested version is updated with brew upgrade exapump" "brew upgrade exapump" "$(cat "$_UCS_S/calls")"
+check "...the screen names the owner, the command and the version it reached" "1 1 0 0" \
+    "$(printf '%s\n' "$_ucs_out" | grep -cF 'exapump was installed with Homebrew. Updating it with: brew upgrade exapump') $(printf '%s\n' "$_ucs_out" | grep -cF 'exapump updated to 0.14.2 (Homebrew)') $(printf '%s\n' "$_ucs_out" | grep -c 'KIT UPDATER RAN') $_ucs_rc"
+check "...it stays the user's, at the same path" "user|$_UCS_PUMP|0.14.2" \
+    "$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))["components"]["exapump"]; print("%s|%s|%s" % (c["ownership"], c["path"], c["version"]))' "$_UCS_S/kit/manifest.json")"
+echo 0.9.1 > "$_UCS_S/pumpver"; : > "$_UCS_S/calls"
+check "...the --json row is updated, with the owner" \
+    "updated|True|updated exapump 0.9.1 0.14.2 None|updated through its owner, Homebrew: brew upgrade exapump" \
+    "$(_ucs_row "$(_ucs_pump --json)")"
+rm -rf "$_UCS_S"
+
+_ucs_pump_sandbox .cargo/bin
+_ucs_out="$(_ucs_pump)"
+check "a cargo exapump is rebuilt from the tested release tag" \
+    "cargo install --git https://github.com/exasol-labs/exapump --tag v0.14.2 --locked --force exapump|1" \
+    "$(cat "$_UCS_S/calls")|$(printf '%s\n' "$_ucs_out" | grep -cF 'exapump updated to 0.14.2 (cargo)')"
+rm -f "$_UCS_S/bin/cargo"; echo 0.9.1 > "$_UCS_S/pumpver"; : > "$_UCS_S/calls"
+_ucs_out="$(_ucs_pump --json)"
+check "...without cargo on PATH it is kept, with the cargo command as the remedy" \
+    "|current|True|skipped exapump 0.9.1 0.14.2 cargo install --git https://github.com/exasol-labs/exapump --tag v0.14.2 --locked --force exapump|kept as it is: it was installed with cargo, which could not be found. Run the remedy yourself" \
+    "$(cat "$_UCS_S/calls")|$(_ucs_row "$_ucs_out")"
+rm -rf "$_UCS_S"
+
+_ucs_pump_sandbox .local/bin
+_ucs_out="$(_ucs_pump)"; _ucs_rc=$?
+check "a plain exapump in a folder the user can write to is replaced where it is" \
+    "$(_ucs_sha "$_UCS_S/release")|0.14.2" "$(_ucs_sha "$_UCS_PUMP")|$("$_UCS_PUMP" --version | awk '{print $2}')"
+check "...with the kit's verified download of the tested release, and nothing else" \
+    "download https://github.com/exasol-labs/exapump/releases/download/v0.14.2/exapump-0.14.2-$_ucs_os-$_ucs_arch" \
+    "$(cat "$_UCS_S/calls")"
+check "...the screen says so in plain sentences, and the update exits 0" "1 1 0" \
+    "$(printf '%s\n' "$_ucs_out" | grep -cF "exapump in ~/.local/bin was not installed by the kit. Updating it where it is with the kit's verified download of exapump 0.14.2.") $(printf '%s\n' "$_ucs_out" | grep -cF "exapump updated to 0.14.2 (the kit's verified download)") $_ucs_rc"
+check "...the kit does not take it over: same path, still the user's" "user|$_UCS_PUMP|$_UCS_PUMP|0.14.2" \
+    "$(python3 -c 'import json,sys; c=json.load(open(sys.argv[1]))["components"]["exapump"]; print("%s|%s|%s|%s" % (c["ownership"], c["path"], c["ownership_path"], c["version"]))' "$_UCS_S/kit/manifest.json")"
+check "...no temporary file is left in the folder" "exapump" "$(ls -A "$_UCS_S/.local/bin" | tr '\n' ' ' | sed 's/ $//')"
+check "...the kit's own bin folder got nothing" "" "$(ls -A "$_UCS_S/kitbin")"
+cp "$_UCS_S/release" "$_UCS_S/release.keep"
+cat > "$_UCS_PUMP" <<PUMPSTUB
+#!/bin/sh
+echo "exapump \$(cat "$_UCS_S/pumpver")"
+PUMPSTUB
+echo 0.9.1 > "$_UCS_S/pumpver"; : > "$_UCS_S/calls"
+check "...the --json row is updated, and names where" \
+    "updated|True|updated exapump 0.9.1 0.14.2 None|updated where it is with the kit's verified download: ~/.local/bin/exapump" \
+    "$(_ucs_row "$(_ucs_pump --json)")"
+cat > "$_UCS_PUMP" <<PUMPSTUB
+#!/bin/sh
+echo "exapump \$(cat "$_UCS_S/pumpver")"
+PUMPSTUB
+_ucs_before="$(_ucs_sha "$_UCS_PUMP")"; : > "$_UCS_S/bad-digest"
+_ucs_out="$(_ucs_pump)"; _ucs_rc=$?
+check "a download that does not match the pinned digest changes nothing" "$_ucs_before|exapump|0" \
+    "$(_ucs_sha "$_UCS_PUMP")|$(ls -A "$_UCS_S/.local/bin" | tr '\n' ' ' | sed 's/ $//')|$_ucs_rc"
+check "...and says so, with what to run" "1" \
+    "$(printf '%s\n' "$_ucs_out" | grep -cF "Updating exapump with the kit's verified download did not work, so exapump 0.9.1 stays as it is. Run it yourself: exakit update exapump")"
+rm -f "$_UCS_S/bad-digest"
+echo 0.15.0 > "$_UCS_S/pumpver"; : > "$_UCS_S/calls"
+_ucs_out="$(_ucs_pump --json)"
+check "an exapump newer than the tested one runs nothing and is never moved back" \
+    "|$_ucs_before|current|True|ahead exapump 0.15.0 0.14.2 None|None" \
+    "$(cat "$_UCS_S/calls")|$(_ucs_sha "$_UCS_PUMP")|$(_ucs_row "$_ucs_out")"
+echo 0.14.2 > "$_UCS_S/pumpver"
+check "an equal exapump runs nothing and is current" "|current|True|current exapump" \
+    "$(cat "$_UCS_S/calls")|$(_ucs_row "$(_ucs_pump --json)")"
+echo 0.9.1 > "$_UCS_S/pumpver"
+if [ "$(id -u)" != 0 ]; then
+    chmod 555 "$_UCS_S/.local/bin"
+    _ucs_out="$(_ucs_pump)"; _ucs_rc=$?
+    check "an exapump in a folder only an administrator can change is untouched, and nothing runs" "$_ucs_before||0" \
+        "$(_ucs_sha "$_UCS_PUMP")|$(cat "$_UCS_S/calls")|$_ucs_rc"
+    _ucs_line="$(printf '%s\n' "$_ucs_out" | grep -F "Leaving exapump 0.9.1 as it is. Only an administrator can change ~/.local/bin, so update it yourself with: ")"
+    check "...one line says so, with the sudo command for the verified release, and no semicolon" "1|yesyes|no" \
+        "$(printf '%s\n' "$_ucs_line" | grep -c .)|$(_ucs_has "$_ucs_line" "https://github.com/exasol-labs/exapump/releases/download/v0.14.2/exapump-0.14.2-$_ucs_os-$_ucs_arch && test \"\$(shasum -a 256 < \"\$f\")\" = \"$(_ucs_sha "$_UCS_S/release")  -\" && ")$(_ucs_has "$_ucs_line" "sudo install -m 755 \"\$f\" \"$_UCS_PUMP\"")|$(_ucs_has "$_ucs_line" ";")"
+    check "...its --json row carries that command as the remedy" \
+        "skipped|kept as it is: only an administrator can change the folder it is in. Run the remedy yourself|yes" \
+        "$(_ucs_pump --json | sed -n "$_json_range" | python3 -c '
+import json, sys
+d = json.load(sys.stdin); e = d["skipped"][0]
+print("skipped|%s|%s" % (e.get("remedy_hint"), "yes" if "sudo install -m 755" in (e["remedy"] or "") else "no"))')"
+    chmod 755 "$_UCS_S/.local/bin"
+fi
+# A link points into something that manages its own versions: kept, generic line.
+mv "$_UCS_PUMP" "$_UCS_S/elsewhere-exapump"; ln -s "$_UCS_S/elsewhere-exapump" "$_UCS_PUMP"
+_ucs_out="$(_ucs_pump)"
+check "an exapump that is a link the kit cannot trace is kept with the line it always had" "|1" \
+    "$(cat "$_UCS_S/calls")|$(printf '%s\n' "$_ucs_out" | grep -cF 'Leaving exapump 0.9.1 as it is. The kit did not install it and could not tell which tool did, so update it with the tool you installed it with.')"
+rm -rf "$_UCS_S"
+
 # Everything else the kit did not install keeps the line it always had.
 _ucs_sandbox
 _ucs_out="$(HOME="$_UCS_S" EXAKIT_HOME="$_UCS_S/kit" EXAKIT_BIN_DIR="$_UCS_S/kitbin" PATH="$_UCS_S/bin:/usr/bin:/bin" bash -c '
 . "'"$ROOT"'/setup/lib/common.sh" 2>/dev/null
 exakit_print_versions_source_line() { :; }
-exakit_update_targets() { printf "%s\n" exapump; }
+exakit_update_targets() { printf "%s\n" mcp; }
 exakit_component_supported() { return 0; }
 exakit_component_ownership() { printf user; }
 exakit_component_min_kit() { return 1; }
-exakit_component_current()   { echo 0.13.0; }
-exakit_component_available() { echo 0.14.0; }
+exakit_component_current()   { echo 2.3.0; }
+exakit_component_available() { echo 2.4.0; }
 exakit_update_component() { echo "KIT UPDATER RAN for $1"; return 0; }
 exakit_update' 2>&1)"
-check "a user exapump keeps the line it always had, no owner command runs" "1|0|" \
-    "$(printf '%s\n' "$_ucs_out" | grep -cF 'Leaving exapump as it is (the kit did not install it, or has no record that it did).')|$(printf '%s\n' "$_ucs_out" | grep -c 'KIT UPDATER RAN')|$(cat "$_UCS_S/calls")"
+check "a user component with no owner the kit knows keeps the line it always had, nothing runs" "1|0|" \
+    "$(printf '%s\n' "$_ucs_out" | grep -cF 'Leaving mcp as it is (the kit did not install it, or has no record that it did).')|$(printf '%s\n' "$_ucs_out" | grep -c 'KIT UPDATER RAN')|$(cat "$_UCS_S/calls")"
 rm -rf "$_UCS_S"
 rm -rf "$_UCS_HOME"
 

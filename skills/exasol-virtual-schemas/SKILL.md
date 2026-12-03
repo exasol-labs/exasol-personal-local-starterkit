@@ -76,7 +76,10 @@ exakit source check <name> --json                                   # later: a f
   shell history; unread parameters are dropped by name. An agent always gives a string
   without a password and the credential in a file: other local users can read the command line.
 - **Name**: the form asks "Name (alias) for this connection" (`--name`): lower case
-  letters, digits and `_`, a letter first, at most 40 (`sales`). The tables appear
+  letters, digits and `_`, a letter or digit first, at most 40 (`sales`, `2024_sales`).
+  Typed at a terminal, a name is made valid and shown (`My-DB` is saved as `my_db`);
+  a `--name` that is not valid is refused with the one to use (`My-DB is not a valid
+  name. Use my_db.`), so an agent gives a valid one. The tables appear
   as `VS_SALES`, the credential in the CONNECTION `EXAKIT_SRC_SALES`.
 - `exakit connect` alone, at a terminal, opens a menu and a panel per source. An agent
   never lands in it; suggest it to a user who connects several sources by hand.

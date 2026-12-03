@@ -1860,13 +1860,76 @@ function Invoke-CmdRepairRuntime {
     exit $repairCode
 }
 
+# $script:ExakitExasolDeployCommands - the launcher's command paths that act on
+# one deployment and take --deployment-dir, from the help of launcher 2.5.0:
+# every one but init and install, which create a deployment (with the kit's
+# folder added they would initialize or install into the kit's own database).
+# A static list, not the launcher's help asked at run time: no second
+# launcher run before every command. The same list as
+# EXAKIT_EXASOL_DEPLOY_COMMANDS in exakit, pinned by
+# tests/personal-scenario-x-ps.ps1.
+$script:ExakitExasolDeployCommands = @(
+    "connect", "status", "start", "stop", "info", "deploy", "destroy", "remove",
+    "config get", "config reset", "config set",
+    "diag info", "diag local", "diag unlock",
+    "mcp disable", "mcp enable", "mcp instructions", "mcp status",
+    "shell container", "shell host",
+    "sidecar config get", "sidecar config reset", "sidecar config set",
+    "sidecar disable", "sidecar enable", "sidecar list", "sidecar status",
+    "slc custom install", "slc custom update", "slc install", "slc list", "slc remove", "slc update")
+
+# Get-ExasolDeployDirAt <args> - where `exakit exasol` puts the kit's
+# --deployment-dir in the launcher's arguments: the number of words before it
+# (the launcher-wide --auto-approve and --log-level in front, then the command
+# path). -1 when the command is not one of $script:ExakitExasolDeployCommands
+# (version, presets, cache, completion, help, no command at all), or when the
+# user named a deployment themselves (-d, --deployment, --deployment-dir, with
+# a space or =) before a `--`, which starts the words of `shell host`'s own
+# command. Twin of exasol_deploy_dir_at in exakit.
+function Get-ExasolDeployDirAt {
+    param([string[]]$Arguments = @())
+    $words = @($Arguments | ForEach-Object { "" + $_ })
+    $i = 0
+    while ($i -lt $words.Count) {
+        $w = $words[$i]
+        if ($w -ceq "--auto-approve" -or $w -clike "--auto-approve=*" -or $w -clike "--log-level=*") { $i++; continue }
+        if ($w -ceq "--log-level") {
+            if ($i + 1 -ge $words.Count) { return -1 }
+            $i += 2
+            continue
+        }
+        break
+    }
+    $len = 0
+    $path = ""
+    for ($k = 0; $k -lt 3 -and ($i + $k) -lt $words.Count; $k++) {
+        $w = $words[$i + $k]
+        if ($w -eq "" -or $w.StartsWith("-")) { break }
+        if ($path) { $path = $path + " " + $w } else { $path = $w }
+        if ($script:ExakitExasolDeployCommands -ccontains $path) { $len = $k + 1 }
+    }
+    if ($len -eq 0) { return -1 }
+    for ($j = $i; $j -lt $words.Count; $j++) {
+        $w = $words[$j]
+        if ($w -ceq "--") { break }
+        if ($w -cmatch '^(-d|--deployment(-dir)?$|--deployment(-dir)?=)') { return -1 }
+    }
+    return ($i + $len)
+}
+
 # Invoke-CmdExasol <args...> - `exakit exasol <args...>`: the kit's own
-# Exasol Personal launcher, run with the arguments exactly as given. That is
+# Exasol Personal launcher, run with the arguments as given. That is
 # the kit's own in its folder (never on PATH) in every mode, and, until its
 # update, the one a 0.3.0 kit's launcher receipt names. Its output and its
 # exit code are its own. Windows PowerShell 5.1 (and Legacy argument passing)
 # drops an empty argument to a native program and splits on embedded quotes,
-# so those are passed in a form it keeps. Twin of cmd_exasol.
+# so those are passed in a form it keeps.
+# THE KIT'S OWN DATABASE BY DEFAULT: a command that acts on a deployment and
+# names none (Get-ExasolDeployDirAt) gets --deployment-dir with the kit's
+# folder, where it is now (Update-PersonalDeployDir), so `exakit exasol
+# connect` reaches the kit's database, never the launcher's `default`. With
+# no deployment recorded (no kit database yet) the arguments go as typed.
+# Twin of cmd_exasol.
 function Invoke-CmdExasol {
     param([string[]]$Arguments = @())
     $cli = "" + (Get-ExakitManifestValue "components.personal.ownership_path")
@@ -1883,6 +1946,16 @@ function Invoke-CmdExasol {
     }
     $legacy = ($PSVersionTable.PSVersion.Major -lt 7) -or
         ("" + (Get-Variable -Name PSNativeCommandArgumentPassing -ValueOnly -ErrorAction SilentlyContinue)) -eq "Legacy"
+    $at = Get-ExasolDeployDirAt -Arguments @($Arguments)
+    if ($at -ge 0 -and ("" + (Get-ExakitManifestValue "runtime.deployment_dir")) -and
+        (Get-Command Update-PersonalDeployDir -ErrorAction SilentlyContinue)) {
+        Update-PersonalDeployDir
+        $dir = "" + $script:PersonalDeployDir
+        if ($dir) {
+            $all = @($Arguments)
+            $Arguments = @($all | Select-Object -First $at) + @("--deployment-dir", $dir) + @($all | Select-Object -Skip $at)
+        }
+    }
     $pass = @()
     foreach ($a in @($Arguments)) {
         $v = "" + $a
@@ -2175,6 +2248,8 @@ function Invoke-CmdMigrate {
             $passwordFile = $pf
         } elseif ((-not $json) -and (Test-ExakitInteractive)) {
             Write-Host ("    ? Password of the {0} user in the old database (not shown): " -f $user) -NoNewline
+            # Keys typed before the question are dropped (Clear-ExakitKeyBuffer).
+            Clear-ExakitKeyBuffer
             $secure = Read-Host -AsSecureString
             $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
             try { $script:LegacyPassword = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) }
@@ -3623,6 +3698,8 @@ function Show-ExakitUninstallMenu {
     if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected) {
         Fail "uninstall needs an interactive terminal to confirm; use -Yes for the scripted full uninstall."
     }
+    # Keys typed before the question are dropped (Clear-ExakitKeyBuffer).
+    Clear-ExakitKeyBuffer
     $answer = Read-Host "  ! Type UNINSTALL to remove the items above (anything else cancels)"
     if ($answer -cne "UNINSTALL") { Info "Uninstall cancelled - nothing was removed."; return }
 
@@ -6362,7 +6439,7 @@ function Invoke-CmdConnect {
     # resolve orders them here without it.
     if (-not $name -and -not $json) {
         if (-not $interactive) { Deny-ExakitInput "Give the connection a name with --name (lower case, e.g. sales)." }
-        $name = Read-ExakitVsLineAnswer -Question "Name (alias) for this connection (lower case, e.g. sales)" -Default "" -Required $true -Marks $ask -Label "Name (alias) for this connection"
+        $name = Read-ExakitVsLineName -Marks $ask -Connector $connector
         # A name typed here can be a source already too: its record answers.
         $live = Test-ExakitVsSourceExists -Name $name
     }

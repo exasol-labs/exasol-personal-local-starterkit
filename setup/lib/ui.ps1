@@ -287,29 +287,85 @@ $script:UiTableLive = $false
 $script:UiSpinIndent = "  "
 $script:UiSpinPrefix = ""
 
-# A GROUPED STEP DRAWN AS A BAR. "Setup Utilities" shows its items as one bar
-# line under the ticks of the items already done: the bar, the count and the
-# item's name stay fixed for the item, and what follows the dot is whatever the
-# item's own code says it is doing now (its Start-ExakitSpinner calls, which
-# only set the words while the bar runs). Pause/resume do nothing under a bar:
-# the item's own lines are held anyway. Display only.
-# Twins: ui_bar_begin / ui_bar_end in ui.sh.
+# A GROUPED STEP DRAWN AS A BAR. "Setup Utilities" shows the item running now
+# as TWO lines under the ticks of the items already done: the count and the
+# item's name lead, the bar and the time sit at a FIXED column
+# (Get-ExakitStepBarGeometry) that the ticks above share, and the second line is
+# whatever the item's own code says it is doing now (its Start-ExakitSpinner
+# calls, which only set the words while the bar runs), dim, under the name and
+# cut to the console's width. The second line is drawn even while empty, so
+# every frame is the same two lines and the stop clears exactly those.
+# Pause/resume do nothing under a bar: the item's own lines are held anyway.
+# Display only. Twins: ui_bar_begin / ui_bar_end in ui.sh.
 $script:UiBarActive = $false
 $script:UiBarTitle = ""
-function Start-ExakitStepBar([int]$Done, [int]$Total, [string]$Title) {
-    $script:UiBarActive = $false
-    $script:UiBarTitle = $Title
-    if (-not $script:UiFancy) { return }
-    if ($script:UiTableLive) { return }
-    if ($null -ne $script:UiSpinFlag) { Stop-ExakitSpinnerAll }
+# The time column and the detail's width of the bar drawn last. They outlive
+# the bar on purpose: Complete-ExakitStepItem lines its tick up with them after
+# the bar is gone. 0: no bar was drawn, and the tick keeps its own padding.
+$script:UiBarTCol = 0
+$script:UiBarDMax = 0
+# Get-ExakitStepBarGeometry <columns> - @(time column, bar width) for the bar's
+# first line. The time sits at column 65 wherever there is room for it; a
+# narrower console pulls it in, keeping seven columns for "(999s)" plus ONE
+# COLUMN LEFT UNWRITTEN (a line that fills the last cell wraps the next \r a row
+# lower). The bar keeps its twenty cells until the name would have fewer than
+# eight columns, then gives them up down to eight. Twin of _ui_bar_geometry.
+function Get-ExakitStepBarGeometry([int]$Cols) {
+    $t = $Cols - 8
+    if ($t -gt 65) { $t = 65 }
+    $bw = 20
+    # name column (4 + "1/3  ") + at least 8 for the name + a 2-column gap +
+    # the bar + the space before the time.
+    $room = $t - 1 - $bw - 2 - 9
+    if ($room -lt 8) {
+        $bw = $bw - (8 - $room)
+        if ($bw -lt 8) { $bw = 8 }
+    }
+    return @($t, $bw)
+}
+# Get-ExakitStepBarLayout - the bar's two lines for one item: Line1 (indent,
+# count, the name cut with an ellipsis when it would reach the bar, the bar and
+# a space: everything but the time, the time column wide), DInd (the second
+# line's indent, under the name), DMax (how much detail fits after it) and
+# TCol. Twin of _ui_bar_layout.
+function Get-ExakitStepBarLayout([string]$Indent, [int]$Done, [int]$Total, [string]$Title, [int]$Cols) {
     if ($Total -lt 1) { $Total = 1 }
     if ($Done -gt $Total) { $Done = $Total }
     # The count names the item running now (1/3 while the first runs); the
     # bar's fill stays what is done.
     $cur = $Done + 1; if ($cur -gt $Total) { $cur = $Total }
-    $head = "{0}  {1}/{2}  {3}" -f (Get-ExakitBar -Pct ([int]($Done * 100 / $Total))), $cur, $Total, $Title
+    $g = Get-ExakitStepBarGeometry $Cols
+    $tcol = $g[0]; $bw = $g[1]
+    $lead = "{0}{1}/{2}  " -f $Indent, $cur, $Total
+    $bcol = $tcol - 1 - $bw
+    $room = $bcol - 2 - $lead.Length
+    if ($room -lt 1) { $room = 1 }
+    $name = $Title
+    if ($name.Length -gt $room) {
+        $keep = $room - 1
+        if ($keep -lt 1) { $keep = 1 }
+        $name = $name.Substring(0, $keep) + $script:UiEllipsis
+    }
+    $pad = $bcol - $lead.Length - $name.Length
+    if ($pad -lt 2) { $pad = 2 }
+    $line1 = $lead + $name + (" " * $pad) + (Get-ExakitBar -Pct ([int]($Done * 100 / $Total)) -Width $bw) + " "
+    return @{ Line1 = $line1; DInd = (" " * $lead.Length); DMax = ($Cols - 1 - $lead.Length); TCol = $tcol }
+}
+function Start-ExakitStepBar([int]$Done, [int]$Total, [string]$Title) {
+    $script:UiBarActive = $false
+    $script:UiBarTitle = $Title
+    $script:UiBarTCol = 0
+    $script:UiBarDMax = 0
+    if (-not $script:UiFancy) { return }
+    if ($script:UiTableLive) { return }
+    $cols = 80
+    try { if ([Console]::WindowWidth -gt 0) { $cols = [Console]::WindowWidth } } catch { }
+    if ($cols -lt 30) { return }
+    if ($null -ne $script:UiSpinFlag) { Stop-ExakitSpinnerAll }
+    # Laid out once: the first line does not change while the item runs.
+    $lay = Get-ExakitStepBarLayout $script:UiSpinIndent $Done $Total $Title $cols
     try {
-        $script:UiSpinFlag = [hashtable]::Synchronized(@{ Run = $true; Label = $head; Sub = ""; T0 = (Get-Date); Indent = $script:UiSpinIndent; Dot = $script:UiMidDot })
+        $script:UiSpinFlag = [hashtable]::Synchronized(@{ Run = $true; Label = $lay.Line1; Sub = ""; T0 = (Get-Date); DInd = $lay.DInd; Rows = 2 })
         $rs = [runspacefactory]::CreateRunspace()
         $rs.Open()
         $rs.SessionStateProxy.SetVariable('flag', $script:UiSpinFlag)
@@ -319,8 +375,9 @@ function Start-ExakitStepBar([int]$Done, [int]$Total, [string]$Title) {
             $e = [char]27
             while ($flag.Run) {
                 $el = [int]((Get-Date) - $flag.T0).TotalSeconds
-                if ($flag.Sub) { [Console]::Write("`r$($flag.Indent)$($flag.Label) $($flag.Dot) $($flag.Sub) ${e}[2m(${el}s)${e}[0m${e}[K") }
-                else { [Console]::Write("`r$($flag.Indent)$($flag.Label) ${e}[2m(${el}s)${e}[0m${e}[K") }
+                # Both lines in one write, from the first line's start and back
+                # to it: no frame ends a row lower than it began.
+                [Console]::Write("`r$($flag.Label)${e}[2m(${el}s)${e}[0m${e}[K`n`r$($flag.DInd)${e}[2m$($flag.Sub)${e}[0m${e}[K${e}[1A`r")
                 Start-Sleep -Milliseconds 200
             }
         })
@@ -329,6 +386,8 @@ function Start-ExakitStepBar([int]$Done, [int]$Total, [string]$Title) {
         $script:UiSpinRs = $rs
         $script:UiSpinNested = 0
         $script:UiBarActive = $true
+        $script:UiBarTCol = $lay.TCol
+        $script:UiBarDMax = $lay.DMax
         [void]$ps.BeginInvoke()
     } catch {
         $script:UiSpinFlag = $null; $script:UiSpinPs = $null; $script:UiSpinRs = $null; $script:UiBarActive = $false
@@ -340,12 +399,23 @@ function Stop-ExakitStepBar {
     $script:UiBarActive = $false
     Stop-ExakitSpinnerAll
 }
+# Get-ExakitStepBarTickWidth - how wide an item's tick line pads its title so
+# its time lands in the bar's time column: "    + " is six columns and a space
+# precedes the time. 0 when no bar was drawn. Twin of ui_bar_tick_width.
+function Get-ExakitStepBarTickWidth {
+    if ($script:UiBarTCol -le 0) { return 0 }
+    return ($script:UiBarTCol - 7)
+}
 # Set-ExakitStepBarSub - what the item is doing now. The item's own name is
 # already on the bar, so a label that is just that name says nothing new.
 function Set-ExakitStepBarSub([string]$Label) {
     if (-not $script:UiBarActive -or $null -eq $script:UiSpinFlag) { return }
     if ($Label -and $script:UiBarTitle -and $Label.StartsWith($script:UiBarTitle)) { $Label = "" }
     if ($Label) { $Label = $Label.Substring(0, 1).ToLowerInvariant() + $Label.Substring(1) }
+    # Cut to the second line's width here, once, rather than in every frame.
+    if ($script:UiBarDMax -gt 1 -and $Label.Length -gt $script:UiBarDMax) {
+        $Label = $Label.Substring(0, $script:UiBarDMax - 1) + $script:UiEllipsis
+    }
     try { $script:UiSpinFlag.Sub = $Label } catch { }
 }
 
@@ -368,21 +438,90 @@ function Start-ExakitSpinner([string]$Label) {
             $Label = $script:UiSpinPrefix + "  " + $Label.Substring(0, 1).ToLowerInvariant() + $Label.Substring(1)
         }
     }
+    # A live label (Start-ExakitSpinnerLive) is what every spinner of that job
+    # says, and its start is where they all count from. Twin of the same in
+    # ui_spin_begin.
+    $live = $null
+    $t0 = Get-Date
+    if ($null -ne $script:UiSpinLive -and -not $script:UiSpinPrefix) { $live = $script:UiSpinLive; $t0 = $live.T0 }
     try {
-        $script:UiSpinFlag = [hashtable]::Synchronized(@{ Run = $true; Label = $Label; T0 = (Get-Date); Indent = $script:UiSpinIndent })
+        $script:UiSpinFlag = [hashtable]::Synchronized(@{ Run = $true; Label = $Label; T0 = $t0; Indent = $script:UiSpinIndent; Live = $live; Cols = 80 })
+        # The window's width, once: a frame wider than it wraps, and every frame
+        # after it stacks one more copy of the line. Twin of ui_spin_begin.
+        try { if ([Console]::WindowWidth -gt 0) { $script:UiSpinFlag.Cols = [Console]::WindowWidth } } catch { }
         $rs = [runspacefactory]::CreateRunspace()
         $rs.Open()
         $rs.SessionStateProxy.SetVariable('flag', $script:UiSpinFlag)
+        $rs.SessionStateProxy.SetVariable('liveTextSource', ${function:Get-ExakitLiveText}.ToString())
         $ps = [powershell]::Create()
         $ps.Runspace = $rs
         [void]$ps.AddScript({
             $frames = @('⠋','⠙','⠹','⠸','⠼','⠴','⠦','⠧','⠇','⠏')
             $e = [char]27
             $i = 0
+            # A download under a live label: its size, total and speed join the
+            # words every second frame. Samples at the first look after each
+            # whole second turns; the first, partial second is never one; the
+            # speed is over the last two seconds. Twin of _ui_live_progress.
+            $liveText = [scriptblock]::Create($liveTextSource)
+            $n = 0; $watched = ""; $sec = $null; $smp = @(); $tenths = $null; $text = $null
             while ($flag.Run) {
                 $el = [int]((Get-Date) - $flag.T0).TotalSeconds
+                $label = $flag.Label
+                $live = $flag.Live
+                if ($null -ne $live) {
+                    $label = $live.Base
+                    if ($live.Say) { $label = "$label $($live.Mid) $($live.Say)" }
+                    $w = "" + $live.Watch
+                    if ($w -ne $watched) { $watched = $w; $sec = $null; $smp = @(); $tenths = $null; $text = $null }
+                    if ($w) {
+                        $n++
+                        if ($n % 2 -eq 1) {
+                            try {
+                                if ($live.Total -lt 0 -and $null -ne $live.HeadAr -and $live.HeadAr.IsCompleted) {
+                                    $len = 0
+                                    try { $r = $live.HeadReq.EndGetResponse($live.HeadAr); $len = $r.ContentLength; $r.Close() } catch { }
+                                    if ($len -gt 0) { $live.Total = $len } else { $live.Total = 0 }
+                                    $live.HeadAr = $null
+                                }
+                                $fi = New-Object System.IO.FileInfo $w
+                                if ($fi.Exists) {
+                                    $b = [int64]$fi.Length
+                                    $now = [int64][Math]::Floor([DateTime]::UtcNow.Ticks / 10000000)
+                                    if ($null -eq $sec) { $sec = $now }
+                                    elseif ($now -ne $sec) {
+                                        $sec = $now
+                                        $smp = @($smp + ,@($now, $b))
+                                        if ($smp.Count -gt 3) { $smp = @($smp[($smp.Count - 3)..($smp.Count - 1)]) }
+                                        $old = $smp[0]
+                                        if ($now -gt $old[0]) {
+                                            $d = $b - $old[1]; if ($d -lt 0) { $d = 0 }
+                                            $dt = $now - $old[0]
+                                            $tenths = [int64][Math]::Floor(($d * 10 + 500000 * $dt) / (1000000 * $dt))
+                                        }
+                                    }
+                                    $tot = $null
+                                    if ($live.Total -gt 0) { $tot = $live.Total }
+                                    $text = & $liveText $label $b $tot $tenths $live.Mid
+                                }
+                            } catch { }
+                        }
+                        if ($text) { $label = $text }
+                    }
+                }
+                # The words cut to the window with an ellipsis: the indent, the
+                # frame and two spaces, "(<n>s)", and the last column kept free.
+                if ($label) {
+                    $room = $flag.Cols - ("" + $flag.Indent).Length - 4 - ("" + $el).Length - 3
+                    if ($label.Length -gt $room) {
+                        $keep = $room - 1
+                        if ($keep -lt 1) { $keep = 1 }
+                        if ($keep -gt $label.Length) { $keep = $label.Length }
+                        $label = $label.Substring(0, $keep) + "…"
+                    }
+                }
                 # No label: the spinner alone (the heading above says what is coming). Twin of ui_spin_begin "".
-                if ($flag.Label) { [Console]::Write("`r$($flag.Indent)${e}[38;5;35m$($frames[$i])${e}[0m $($flag.Label) ${e}[2m(${el}s)${e}[0m${e}[K") }
+                if ($label) { [Console]::Write("`r$($flag.Indent)${e}[38;5;35m$($frames[$i])${e}[0m $label ${e}[2m(${el}s)${e}[0m${e}[K") }
                 else { [Console]::Write("`r$($flag.Indent)${e}[38;5;35m$($frames[$i])${e}[0m${e}[K") }
                 $i = ($i + 1) % 10
                 Start-Sleep -Milliseconds 90
@@ -407,11 +546,14 @@ function Stop-ExakitSpinner {
     }
     if ($null -eq $script:UiSpinFlag) { return }
     $script:UiBarActive = $false
+    # The bar is two lines: clear from its first to the end of the screen.
+    $clr = "[K"
+    try { if ($script:UiSpinFlag.Rows -eq 2) { $clr = "[J" } } catch { }
     try { $script:UiSpinFlag.Run = $false; Start-Sleep -Milliseconds 110 } catch { }
     try { if ($script:UiSpinPs) { $script:UiSpinPs.Stop(); $script:UiSpinPs.Dispose() } } catch { }
     try { if ($script:UiSpinRs) { $script:UiSpinRs.Close(); $script:UiSpinRs.Dispose() } } catch { }
     $script:UiSpinPs = $null; $script:UiSpinRs = $null; $script:UiSpinFlag = $null
-    try { [Console]::Write("`r$($script:UiEsc)[K$($script:UiEsc)[?25h") } catch { }  # clear line, restore cursor
+    try { [Console]::Write("`r$($script:UiEsc)$clr$($script:UiEsc)[?25h") } catch { }  # clear line, restore cursor
 }
 
 # Stop-ExakitSpinnerAll - the line is wanted NOW (a table is about to be drawn
@@ -471,6 +613,61 @@ function Set-ExakitSpinnerLabel([string]$Label) {
     try { $script:UiSpinFlag.Label = $Label; $script:UiSpinFlag.T0 = (Get-Date) } catch { }
 }
 
+# Start-ExakitSpinnerLive <words> - ONE JOB, SEVERAL SPINNERS, ONE LINE: the
+# launcher download is a download, a checksum and (from GitHub) an unpack,
+# each under a spinner of its own. With a live label every one of them says the
+# job's words, then " · " and the phase, and counts from the job's start:
+#
+#   ⠴ Downloading Exasol launcher v2.5.0 · 96 / 227 MB · 11.2 MB/s (9s)
+#   ⠴ Downloading Exasol launcher v2.5.0 · verifying checksum (19s)
+#
+# Each spinner still clears its line when it stops, so none of it stays on
+# screen. The animator reads the hashtable every frame, so a phase changes a
+# running spinner too. A grouped item (its prefix leads the line), or no
+# console that animates: nothing changes. Twins: ui_spin_live_begin /
+# ui_spin_live_say / ui_spin_live_watch / ui_spin_live_end in ui.sh.
+$script:UiSpinLive = $null
+function Start-ExakitSpinnerLive([string]$Base) {
+    $script:UiSpinLive = [hashtable]::Synchronized(@{ Base = $Base; Say = ""; Watch = ""; Total = -1; T0 = (Get-Date); Mid = $script:UiMidDot; HeadReq = $null; HeadAr = $null })
+}
+# Set-ExakitSpinnerLiveSay <phase> - the words after " · "; empty: the job's
+# words alone.
+function Set-ExakitSpinnerLiveSay([string]$Say) {
+    if ($null -ne $script:UiSpinLive) { $script:UiSpinLive.Say = $Say }
+}
+# Set-ExakitSpinnerLiveWatch <file> - the file a download is writing: the
+# spinner shows how much has arrived, of how much (Total, once a HEAD answers;
+# Get-ExakitFileLive asks it) and how fast. Empty: watch nothing.
+function Set-ExakitSpinnerLiveWatch([string]$Path) {
+    if ($null -eq $script:UiSpinLive) { return }
+    $script:UiSpinLive.Total = -1
+    $script:UiSpinLive.Watch = $Path
+}
+function Stop-ExakitSpinnerLive {
+    $live = $script:UiSpinLive
+    $script:UiSpinLive = $null
+    if ($null -ne $live -and $null -ne $live.HeadReq) { try { $live.HeadReq.Abort() } catch { } }
+}
+# Get-ExakitLiveText <base> <bytes> <total-bytes|$null> <speed-tenths|$null>
+# [<separator>] - the label while a download runs: "<base> · 96 / 227 MB ·
+# 11.2 MB/s"; no total known: "<base> · 96 MB · 11.2 MB/s"; no speed yet: the
+# size alone. Megabytes as macOS Finder counts them, the same on every
+# platform: decimal, 1 MB = 1,000,000 bytes, whole and rounded; the speed to
+# one decimal. Self-contained: the animator's runspace runs a copy of it. Twin
+# of ui_live_text.
+function Get-ExakitLiveText {
+    param($Base, $Bytes, $Total, $Tenths, $Mid)
+    if (-not $Mid) { $Mid = [string][char]0x00B7 }
+    $t = "$Base $Mid " + [int64][Math]::Floor(([int64]$Bytes + 500000) / 1000000)
+    if ($null -ne $Total -and "$Total" -ne "") { $t += " / " + [int64][Math]::Floor(([int64]$Total + 500000) / 1000000) }
+    $t += " MB"
+    if ($null -ne $Tenths -and "$Tenths" -ne "") {
+        $tt = [int64]$Tenths
+        $t += " $Mid " + [int64][Math]::Floor($tt / 10) + "." + ($tt % 10) + " MB/s"
+    }
+    return $t
+}
+
 function Restore-ExakitCursor { Disable-ExakitMenuMouse; if ($script:UiFancy) { try { [Console]::Write("$($script:UiEsc)[?25h") } catch { } } }
 
 # --- mouse in the menus -------------------------------------------------------
@@ -527,6 +724,16 @@ function Test-ExakitMenuConsole {
     try {
         return ([Environment]::UserInteractive -and -not [Console]::IsInputRedirected)
     } catch { return $false }
+}
+
+# Clear-ExakitKeyBuffer - the keys typed and not yet read are read and dropped:
+# before a question reads its answer, so only keys pressed once it is on screen
+# count, and when a table stops animating. The console echoes nothing while
+# nothing reads, so this is all the Windows side needs. Quiet where there is no
+# console to read (input redirected: KeyAvailable throws). Twin of
+# _ui_input_drain in ui.sh.
+function Clear-ExakitKeyBuffer {
+    try { while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) } } catch { }
 }
 
 # Read-ExakitMenuKey - one keypress for a menu: @{ Name = Enter | Space | Up | Down
@@ -1939,7 +2146,7 @@ function Stop-ExakitTable {
     # Keys typed while it animated are thrown away, so a stray Enter cannot
     # answer the next question on its own. (The console does not echo them while
     # nothing reads, so the frame itself stays put.) Twin of _ui_input_release.
-    try { while ([Console]::KeyAvailable) { [void][Console]::ReadKey($true) } } catch { }
+    Clear-ExakitKeyBuffer
     # The animator can be stopped part-way through a frame, so the last thing
     # drawn is redrawn deliberately rather than trusted.
     if ($null -ne $Table) { Update-ExakitTable -Table $Table -Cursor 0 }
@@ -2390,6 +2597,8 @@ function Invoke-ExakitTableMenu {
     # Normally nothing of this table is on screen yet; a re-ask says otherwise.
     $drawn = 0
     if ($OnScreen -gt 0) { $drawn = $OnScreen }
+    # Only keys pressed once the table is up answer it (Clear-ExakitKeyBuffer).
+    Clear-ExakitKeyBuffer
     # A click ticks or unticks the row under it, like Space; Enter still confirms.
     Enable-ExakitMenuMouse
     try {
@@ -2570,6 +2779,8 @@ function Read-ExakitPickMenu {
     $cur = $Start; if ($cur -lt 1 -or $cur -gt $n) { $cur = 1 }
     $off = 0; $drawn = 0; $pick = 0
     $e = $script:UiEsc
+    # Only keys pressed once the menu is up answer it (Clear-ExakitKeyBuffer).
+    Clear-ExakitKeyBuffer
     while ($true) {
         if ($cur -le $off) { $off = $cur - 1 }
         if ($cur -gt ($off + $view)) { $off = $cur - $view }
@@ -2668,6 +2879,50 @@ function Open-ExakitUrl {
     } catch { return $false }
 }
 
+# Enter-ExakitAltScreen - a command that draws one screen at a time (exakit
+# source at a console) takes the console's alternate screen, as less does: what
+# it draws there goes when it leaves (Exit-ExakitAltScreen), and the screen the
+# person had comes back as it was. A console without virtual terminal sequences
+# (old conhost), or EXAKIT_NO_ALTSCREEN=1, only clears the window. $false, with
+# nothing done, when it is held already: only the caller that took it leaves
+# it. While it is held EXAKIT_ALT_SCREEN_HELD=1 is in the environment, so what
+# runs inside (a child exakit) knows: the reader (Show-ExakitPager) then clears
+# the window instead of switching screens, because a second switch would end
+# the first. The caller leaves it in a finally block, so Ctrl-C, a failure or
+# any exit gives the screen back. Twin of ui_alt_screen_enter in ui.sh.
+function Enter-ExakitAltScreen {
+    if ($env:EXAKIT_ALT_SCREEN_HELD -eq "1") { return $false }
+    $script:UiAltReal = [bool]$script:UiVt -and $env:EXAKIT_NO_ALTSCREEN -ne "1"
+    $env:EXAKIT_ALT_SCREEN_HELD = "1"
+    $script:UiAltOwner = $true
+    $e = $script:UiEsc
+    if ($script:UiAltReal) { [Console]::Write("$e[?1049h") }
+    Clear-ExakitScreen
+    return $true
+}
+
+# Exit-ExakitAltScreen - the alternate screen Enter-ExakitAltScreen took is
+# left and the person's screen is back, the cursor shown. Nothing when this
+# shell does not hold it, so it is safe to call on every way out. Twin of
+# ui_alt_screen_leave in ui.sh.
+function Exit-ExakitAltScreen {
+    if (-not $script:UiAltOwner) { return }
+    $script:UiAltOwner = $false
+    Remove-Item Env:\EXAKIT_ALT_SCREEN_HELD -ErrorAction SilentlyContinue
+    $e = $script:UiEsc
+    if ($script:UiAltReal) { [Console]::Write("$e[?1049l") }
+    [Console]::Write("$e[?25h")
+}
+
+# Clear-ExakitScreen - the next screen starts on a clean one: cursor home and
+# clear (never a saved cursor position, which some terminals ignore), or the
+# console's own Clear without virtual terminal sequences.
+function Clear-ExakitScreen {
+    $e = $script:UiEsc
+    if ($script:UiVt) { [Console]::Write("$e[H$e[2J") }
+    else { try { [Console]::Clear() } catch { [Console]::Write("$e[2J$e[H") } }
+}
+
 # Show-ExakitPager -Lines -Footer [-Keys] [-OpenPath] [-OpenUrl] - a full-window reader, for
 # a guide: the lines (one console row each, colour included - the caller cuts
 # them to the width) in the console's alternate screen, so the screen under it
@@ -2688,14 +2943,20 @@ function Show-ExakitPager {
     $e = $script:UiEsc
     $rows = @($Lines)
     $n = $rows.Count
-    $alt = [bool]$script:UiVt -and $env:EXAKIT_NO_ALTSCREEN -ne "1"
+    # Inside a command that holds the alternate screen (Enter-ExakitAltScreen):
+    # cleared, not switched, so leaving the reader does not end that screen.
+    # Cleared with Clear-ExakitScreen, as ui_pager clears: the VT clear on a
+    # console that has it, the console's own Clear only without (WIN-04).
+    $alt = [bool]$script:UiVt -and $env:EXAKIT_NO_ALTSCREEN -ne "1" -and $env:EXAKIT_ALT_SCREEN_HELD -ne "1"
     $result = "eof"
     $top = 0; $note = ""
     $updown = "Up/Down"
     if ($script:UiFancy) { $updown = ([string][char]0x2191) + "/" + ([string][char]0x2193) }
+    # Only keys pressed once the page is up move it (Clear-ExakitKeyBuffer).
+    Clear-ExakitKeyBuffer
     try {
         if ($alt) { [Console]::Write("$e[?1049h$e[2J$e[H$e[?25l") }
-        else { try { [Console]::Clear() } catch { [Console]::Write("$e[2J$e[H") }; [Console]::Write("$e[?25l") }
+        else { Clear-ExakitScreen; [Console]::Write("$e[?25l") }
         while ($true) {
             $cols = 80; try { $cols = [Console]::WindowWidth } catch { }
             if ("$env:COLUMNS" -match '^[0-9]+$' -and [int]$env:COLUMNS -ge 20) { $cols = [int]$env:COLUMNS }
@@ -2793,7 +3054,7 @@ function Show-ExakitPager {
         }
     } finally {
         if ($alt) { [Console]::Write("$e[?1049l") }
-        else { try { [Console]::Clear() } catch { [Console]::Write("$e[2J$e[H") } }
+        else { Clear-ExakitScreen }
         [Console]::Write("$e[?25h")
     }
     return $result

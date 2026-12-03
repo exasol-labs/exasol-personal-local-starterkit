@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import io
 import json
+import ntpath
 import os
 import platform
+import posixpath
 import re
 import secrets
 import shlex
@@ -21,7 +24,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-from process import ManagedProcess, _command, _creation
+from process import ManagedProcess, _command, _creation, command_argv
 from runtime import cmd_file_bytes, AddonFailure, KitContext, cmd_quote, venv_python, write_private, host_machine
 from runtime import glibc_floor_reason, id_text, made_in_this_database, personal_deployment_dir, uninstall_keeps_database
 
@@ -239,7 +242,7 @@ def needs_update(ctx: KitContext) -> bool:
     rewrites it. Never "not installed" for that - the engine and the SCHED schema are there and running."""
     if ctx.manifest.get(f"{RECEIPT}.backend") == "sidecar" or not installed_version(ctx):
         return False
-    return _legacy_launcher(ctx) is not None or not paths(ctx)[1].is_file()
+    return _legacy_launcher(ctx) is not None or not paths(ctx)[1].is_file() or _predates_lock(ctx)
 
 
 def system_present(ctx: KitContext) -> bool:
@@ -535,6 +538,64 @@ def _legacy_pids(ctx: KitContext) -> set[int]:
     return found
 
 
+def _supervisor_pids(ctx: KitContext) -> set[int]:
+    """Every supervisor of this home (scheduler_launcher.py <home> ...), however it was started: the recorded one,
+    and one a login entry started that nothing recorded (0.3.1 ran two of them, issue #65)."""
+    home = paths(ctx)[0]
+    if os.name == "nt":
+        args = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*scheduler_launcher.py*' } | "
+                "Select-Object -ExpandProperty ProcessId"]
+    else:
+        args = ["pgrep", "-f", "scheduler_launcher.py"]
+    found: set[int] = set()
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, check=False, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return found
+    for line in result.stdout.splitlines():
+        if line.strip().isdigit() and int(line.strip()) != os.getpid():
+            if _is_supervisor(command_argv(int(line.strip())), home):
+                found.add(int(line.strip()))
+    return found
+
+
+def _is_supervisor(argv: list[str] | None, home: Path) -> bool:
+    """argv is a supervisor of exactly this home: a Python interpreter running marketplace/scheduler_launcher.py with
+    the home as the next word, whole (SEC-09, UPD-06). Every start path, 0.3.1's included, runs [python, script,
+    home, engine, manifest, credential]. A command that only mentions the script and the home (a grep, an editor),
+    or a supervisor of a home whose path ends with this one, is not it."""
+    if not argv or len(argv) < 3:
+        return False
+    flavour = ntpath if os.name == "nt" else posixpath
+    script = flavour.normcase(argv[1]).replace("\\", "/")
+    if "python" not in flavour.basename(argv[0]).lower() or not script.endswith("/marketplace/scheduler_launcher.py"):
+        return False
+    return flavour.normcase(argv[2]) == flavour.normcase(str(home))
+
+
+def _predates_lock(ctx: KitContext) -> bool:
+    """A scheduler runs, and no supervisor holds the lock (ONE SUPERVISOR PER HOME in scheduler_launcher.py): it was
+    started by a launcher from before the lock (0.3.1), and there may be two. The update, and a start, stop every
+    supervisor of this home and start one that takes the lock. A lock that cannot be had at all says nothing."""
+    if ctx.manifest.get(f"{RECEIPT}.backend") == "sidecar" or not installed_version(ctx):
+        return False
+    home = paths(ctx)[0]
+    if not home.is_dir() or not _running(ctx):
+        return False
+    import scheduler_launcher
+
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            fd = scheduler_launcher.single_instance(home, 0)
+    except OSError:
+        return False
+    if fd is None or fd == scheduler_launcher.UNGUARDED:
+        return False
+    scheduler_launcher.release(fd)
+    return True
+
+
 def _running(ctx: KitContext) -> bool:
     if ctx.manifest.get(f"{RECEIPT}.backend") == "sidecar":
         return bool(_sidecar_status(ctx).get("running"))
@@ -572,9 +633,10 @@ def start(ctx: KitContext) -> None:
     if not installed_version(ctx):
         raise AddonFailure("Scheduler is not installed; run exakit marketplace exasol-scheduler")
     if _running(ctx):
-        if not (paths(ctx)[0] / "restarting").is_file():
+        if not (paths(ctx)[0] / "restarting").is_file() and not _predates_lock(ctx):
             return
-        # Asked to start while its supervisor waits out a backoff: start over, so the engine is tried now.
+        # Asked to start while its supervisor waits out a backoff: start over, so the engine is tried now. Or it
+        # runs from a launcher from before the lock (_predates_lock): every supervisor of this home goes, one comes.
         stop(ctx)
     if ctx.manifest.get(f"{RECEIPT}.backend") == "sidecar":
         # Re-enabling keeps the saved definition (the scheduler user, the image).
@@ -629,6 +691,23 @@ def stop(ctx: KitContext) -> None:
             if not _command(pid):
                 break
             time.sleep(0.2)
+    # Every other supervisor of this home before its engine, or it would start the engine again (exit -15 is a
+    # failure to it): a login entry's, which nothing recorded.
+    others = _supervisor_pids(ctx) - {pid}
+    for other in others:
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(other), "/T", "/F"], capture_output=True, check=False, timeout=10)
+            elif os.getpgid(other) == other:
+                os.killpg(other, signal.SIGTERM)
+            else:
+                os.kill(other, signal.SIGTERM)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    for _ in range(25):
+        if not any(_command(other) for other in others):
+            break
+        time.sleep(0.2)
     for legacy_pid in _legacy_pids(ctx):
         if legacy_pid == pid:
             continue

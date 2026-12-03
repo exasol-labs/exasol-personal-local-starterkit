@@ -1,5 +1,38 @@
 # Changelog
 
+## 0.3.2
+
+**Smoother connect and install screens, and component updates. It follows 0.3.1.**
+
+### Federation
+
+- **MongoDB: paste the Atlas connection string as it is.** At the MongoDB URI question, a `user:password@` in the URI, or Atlas's `<db_username>:<db_password>@` placeholders, is taken out and not used, one line says so, and Username and Password are asked as usual. An example shows above the question. `--url` and `--set uri=` on the command line work as before.
+- **The connection name is fixed for you.** At "Name (alias) for this connection", `SALES`, `my-db`, `my db` or `ventes-été` is saved as `sales`, `my_db` or `ventes_ete`, and one line says `Saved as my_db (from My-DB).` Only an empty name, one with no letter or digit, and a name already in use are refused, each with its own message. A name may now start with a digit, such as `2024_sales`. `--name` on the command line is not changed for you: it is refused, and the message names the valid form.
+- The Notes section after a MongoDB connect is gone. The MongoDB skill keeps the same guidance for agents.
+
+### Install
+
+- **Keys pressed while the installer works are not echoed and never answer a question.** Pressing Enter during a download or a deploy used to repeat the spinner lines down the screen and answer the next questions, such as the database choice and the data and add-on tables. Each step now holds the keyboard, and each question takes only the keys pressed after it appears. On Windows, keys typed before a question are dropped too.
+- **Setup Utilities shows the item first and its bar on the right.** The count and the name lead, the bar and the time stay in one column, and what the item is doing is a dim line under it.
+- **`exakit source` shows one screen at a time.** Each action's result appears on its own under its title, `Enter` goes back to a fresh card with the cursor on the last action, `Tables and columns` opens in the pager, and leaving restores your terminal as it was. Scripts and `--json` are unchanged.
+
+### Add-ons
+
+- **Exasol Scheduler runs one engine, so a task runs once (#65).** On macOS, installing it from the marketplace started two engines, and every task ran twice. Now a second copy, from the login entry, `exakit start` or a run by hand, sees the one already running and exits.
+
+### Exasol launcher
+
+- **`exakit exasol` reaches the kit's own database without `-d`.** `exakit exasol connect`, `status`, `stop`, `info` and every other launcher command that acts on a deployment now use the kit's `starter-kit-local` when you name none, instead of the launcher's empty `default`. A `-d`, `--deployment` or `--deployment-dir` you type is kept as it is (#66).
+
+### Components
+
+- exapump 0.14.2, uv 0.13.12 and the Dash Server add-on 0.3.1. Dash Server 0.3.1 recognises the kit's SQL preprocessor, so dashboards on a published Semantic Views model build on the kit.
+- **Your own exapump is updated, never removed.** `exakit update` updates an exapump you installed yourself with the tool that installed it, such as Homebrew, cargo or scoop. One you put in a folder of your own, such as `~/.local/bin`, is replaced where it is with the kit's verified download, and stays yours. When the kit cannot update it, one line gives the command to run. Before Step 3, an exapump older than 0.9.2 is updated the same way, or the kit uses its own copy and leaves yours as it is.
+
+### Upgrading from 0.3.1
+
+- Run `exakit update`. Your database, data, sources and AI clients stay as they are.
+
 ## 0.3.1
 
 **Exasol Personal 2.5.0, the kit's own database `starter-kit-local`, and fixes from the first days of 0.3.0. It follows 0.3.0.**

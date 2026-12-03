@@ -212,8 +212,9 @@ export EXAKIT_MARKETPLACE_PYTHON_APPLY
 # too. ui_table_abort first, because it is what ui.sh traps EXIT with when
 # nothing else has, and a table must stop drawing before its state file goes.
 # A command that turns on the installer's failure handling replaces this with
-# exakit_on_failure, which sweeps as well.
-trap 'command -v ui_table_abort >/dev/null 2>&1 && ui_table_abort; exakit_sweep_tmp' EXIT
+# exakit_on_failure, which sweeps as well. Then the keyboard hold of a bar or a
+# step, if one is still on, is let go: the terminal gets echo and line mode back.
+trap 'command -v ui_table_abort >/dev/null 2>&1 && ui_table_abort; command -v _ui_input_release_all >/dev/null 2>&1 && _ui_input_release_all; exakit_sweep_tmp' EXIT
 # The manifest's read-once copy (read-only commands, see manifest_get) is a
 # scratch file of this process: named here, in the top shell, so the sweep has it.
 if [ "${EXAKIT_READONLY_QUERY:-0}" = 1 ] && command -v _exakit_manifest_snap_path >/dev/null 2>&1; then
@@ -2103,8 +2104,11 @@ cmd_migrate() {
             [ "$_mg_json" -eq 1 ] && _mg_tty=""
             if [ -n "$_mg_tty" ]; then
                 [ "$_mg_tty" = stdin ] && _mg_tty=/dev/stdin
+                # Keys typed before the question are dropped (_ui_input_pause).
+                _ui_input_pause
                 printf '    %s?%s Password of the %s user in the old database (not shown): ' "${UI_ASK:-}" "${UI_RESET:-}" "$EXAKIT_LEGACY_USER" > "$_mg_tty"
                 IFS= read -rs EXAKIT_LEGACY_PASSWORD < "$_mg_tty" || EXAKIT_LEGACY_PASSWORD=""
+                _ui_input_resume
                 # An arrow pressed in it is no part of the password.
                 exakit_drop_key_escapes "$EXAKIT_LEGACY_PASSWORD"; EXAKIT_LEGACY_PASSWORD="$_EKE_OUT"; _EKE_OUT=""
                 printf '\n' > "$_mg_tty"
@@ -2409,13 +2413,67 @@ cmd_kit2_script() {
 
 # cmd_logs [target] [-f|--follow] [--lines N] [--path] — every log the kit can
 # show, in one place. No target lists what is available; a target tails it.
+# EXAKIT_EXASOL_DEPLOY_COMMANDS — the launcher's command paths that act on one
+# deployment and take --deployment-dir, from the help of launcher 2.5.0: every
+# one but init and install. Those two create a deployment, and with the kit's
+# folder added they would initialize or install into the kit's own database;
+# without it they make the launcher's own `default`, as the launcher says.
+# A static list, not the launcher's help asked at run time: no second launcher
+# run before every command. tests/personal-named-deploy.sh pins it, and
+# $script:ExakitExasolDeployCommands in exakit.ps1 is the same list.
+EXAKIT_EXASOL_DEPLOY_COMMANDS="connect|status|start|stop|info|deploy|destroy|remove|config get|config reset|config set|diag info|diag local|diag unlock|mcp disable|mcp enable|mcp instructions|mcp status|shell container|shell host|sidecar config get|sidecar config reset|sidecar config set|sidecar disable|sidecar enable|sidecar list|sidecar status|slc custom install|slc custom update|slc install|slc list|slc remove|slc update"
+
+# exasol_deploy_dir_at <args...> — where `exakit exasol` puts the kit's
+# --deployment-dir in the launcher's arguments: the number of words before it
+# (the launcher-wide --auto-approve and --log-level in front, then the command
+# path), printed. Nothing when the command is not one of
+# EXAKIT_EXASOL_DEPLOY_COMMANDS (version, presets, cache, completion, help, no
+# command at all), or when the user named a deployment themselves (-d,
+# --deployment, --deployment-dir, with a space or =) before a `--`, which
+# starts the words of `shell host`'s own command. Right after the command
+# path, so the words after a `--` stay the last ones. Twin of
+# Get-ExasolDeployDirAt in exakit.ps1.
+exasol_deploy_dir_at() {
+    _edda_n=0
+    while [ "$#" -gt 0 ]; do
+        case "$1" in
+            --auto-approve|--auto-approve=*|--log-level=*) shift; _edda_n=$((_edda_n + 1)) ;;
+            --log-level) [ "$#" -ge 2 ] || return 0; shift 2; _edda_n=$((_edda_n + 2)) ;;
+            *) break ;;
+        esac
+    done
+    _edda_len=0; _edda_k=0; _edda_path=""
+    for _edda_w in "$@"; do
+        case "$_edda_w" in ""|-*) break ;; esac
+        _edda_k=$((_edda_k + 1))
+        [ "$_edda_k" -le 3 ] || break
+        _edda_path="${_edda_path:+$_edda_path }$_edda_w"
+        case "|$EXAKIT_EXASOL_DEPLOY_COMMANDS|" in *"|$_edda_path|"*) _edda_len=$_edda_k ;; esac
+    done
+    [ "$_edda_len" -gt 0 ] || return 0
+    for _edda_w in "$@"; do
+        case "$_edda_w" in
+            --) break ;;
+            -d|-d?*|--deployment|--deployment=*|--deployment-dir|--deployment-dir=*) return 0 ;;
+        esac
+    done
+    echo $((_edda_n + _edda_len))
+}
+
 # cmd_exasol <args...> — the KIT'S OWN Exasol Personal launcher, run with the
-# arguments exactly as given (personal_cli: modes K and U the kit folder's, mode
+# arguments as given (personal_cli: modes K and U the kit folder's, mode
 # P the wrapper with the kit's private home there). The
 # launcher takes this process over (exec), so stdin, stdout, stderr and the
 # exit code are its own. The kit's launcher never lives on PATH, so this is
 # how a user reaches it; an advanced user may alias it themselves
 # (alias exasol='exakit exasol'). The kit never writes that alias.
+# THE KIT'S OWN DATABASE BY DEFAULT: a command that acts on a deployment and
+# names none (exasol_deploy_dir_at) gets --deployment-dir with the kit's
+# folder, where it is now (personal_deploy_dir_refresh), so `exakit exasol
+# connect` reaches the kit's database, never the launcher's `default`. Its
+# folder, not -d starter-kit-local: in mode P the kit's deployment is in the
+# kit's private home. With no deployment recorded (no kit database yet) the
+# arguments go as typed.
 # ⇄ twin: Invoke-CmdExasol in exakit.ps1.
 cmd_exasol() {
     _cx_cli=""
@@ -2425,6 +2483,16 @@ cmd_exasol() {
     if [ -z "$_cx_cli" ] || [ ! -x "$_cx_cli" ]; then
         warn "The starter kit has no Exasol launcher of its own yet. Run the installer first."
         return 1
+    fi
+    _cx_at="$(exasol_deploy_dir_at "$@")"
+    if [ -n "$_cx_at" ] && [ -n "$(manifest_get runtime.deployment_dir 2>/dev/null || true)" ]; then
+        # Its stdin stays the launcher's: a refresh that asks the launcher
+        # where its deployments are reads none of it.
+        command -v personal_deploy_dir_refresh >/dev/null 2>&1 && \
+            { personal_deploy_dir_refresh </dev/null >/dev/null 2>&1 || true; }
+        if [ -n "${EXAKIT_PERSONAL_DEPLOY_DIR:-}" ]; then
+            exec "$_cx_cli" "${@:1:$_cx_at}" --deployment-dir "$EXAKIT_PERSONAL_DEPLOY_DIR" "${@:$((_cx_at + 1))}"
+        fi
     fi
     exec "$_cx_cli" "$@"
 }

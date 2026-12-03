@@ -76,6 +76,10 @@ manifest_init >/dev/null 2>&1
 
 replay() { # replay <keys> [VAR=value ...] — the scenario's final screen and answer
     _rp_keys="$1"; shift
+    # The keys wait for the menu's hint line: a menu drops what was typed
+    # before it opened, so a key sent on the clock alone was lost whenever a
+    # loaded machine took longer than the clock to put the menu up.
+    [ -z "$_rp_keys" ] || _rp_keys='\x02to move\x03'"$_rp_keys"
     env "$@" python3 "$ROOT/tests/lib/tty-replay.py" "$ROOT/tests/lib/data-question-scenario.sh" "$ROOT" \
         "Data to load" "$_rp_keys" 2>&1
 }

@@ -87,6 +87,10 @@ exapump_expected_sha256() {
 # against when the release API cannot supply a digest for the requested version.
 exapump_pinned_sha256() {
     case "$1" in
+        exapump-0.14.2-linux-aarch64)  echo "049aaa2d2ee85d5fd1e63211566f5b0553248d6e5584d5299c962059d004acf7" ;;
+        exapump-0.14.2-linux-x86_64)   echo "920c690a41cff6b61a510c5f78567cfce6925923f8dd6cc164a9d74ba81e9d59" ;;
+        exapump-0.14.2-macos-aarch64)  echo "9bbc59cf667dad7dc11e48872d225cde5f11c2308b66bb1431cf162cacd09a76" ;;
+        exapump-0.14.2-macos-x86_64)   echo "44120776fad29f61e240fdcce4c4113c5d2d52f3307f9c62c6c2058bb6fbf076" ;;
         exapump-0.14.1-linux-aarch64)  echo "633beaa235a0ddc52d3a57686f4c8483e416e9b76b4f0417061a3ec99204eba7" ;;
         exapump-0.14.1-linux-x86_64)   echo "4f45f93c4e28fed0e5caec0cf1cb2cdf27eff9f023444e6cfeac8be7a9a0d79c" ;;
         exapump-0.14.1-macos-aarch64)  echo "347e021a8b925c845e21404eb6b8defe33d1c8f6fedb033ea169aa5550ab2cbd" ;;
@@ -151,6 +155,62 @@ exapump_cli() {
     fi
 }
 
+# exapump_replace_in_place <path> <version> - a user's own exapump, a plain
+# file in a folder they can write to, replaced where it is by the <version>
+# release: downloaded and checked against the same SHA-256 exapump_install
+# uses, written to a temporary file in the same folder, proven to run and to
+# be <version>, then moved over the old one in one step. Any failure leaves
+# the user's file exactly as it was. The kit does not take it over: its path
+# and its owner stay the user's. No unverified download is ever used, and no
+# installer script is run. Called in a subshell (_exakit_foreign_run).
+exapump_replace_in_place() {
+    _erp_path="$1"
+    _erp_dir="$(dirname "$1")"
+    EXAKIT_EXAPUMP_VERSION="$2"
+    _erp_asset="$(exapump_asset_name)"
+    _erp_expected="$(exapump_expected_sha256 "$_erp_asset" 2>/dev/null || true)"
+    if [ -z "$_erp_expected" ]; then
+        _exakit_log_file "ERR   no checksum for $_erp_asset, so $_erp_path is left as it is"
+        return 1
+    fi
+    _erp_tmp="$(mktemp "$_erp_dir/.exapump-update.XXXXXX")" || return 1
+    if ! ( fetch "https://github.com/${EXAKIT_EXAPUMP_REPO}/releases/download/v$2/${_erp_asset}" "$_erp_tmp" ); then
+        rm -f "$_erp_tmp"
+        return 1
+    fi
+    if [ "$(sha256_of "$_erp_tmp")" != "$_erp_expected" ]; then
+        _exakit_log_file "ERR   checksum mismatch for $_erp_asset, so $_erp_path is left as it is"
+        rm -f "$_erp_tmp"
+        return 1
+    fi
+    chmod 755 "$_erp_tmp" || { rm -f "$_erp_tmp"; return 1; }
+    case "$("$_erp_tmp" --version 2>/dev/null)" in
+        *"$2"*) : ;;
+        *)
+            _exakit_log_file "ERR   the verified exapump $2 does not run here, so $_erp_path is left as it is"
+            rm -f "$_erp_tmp"
+            return 1 ;;
+    esac
+    mv -f "$_erp_tmp" "$_erp_path" || { rm -f "$_erp_tmp"; return 1; }
+}
+
+# exapump_below_floor <path> <version> - the installer's preflight for a
+# user's own exapump older than components.exapump.min_version, which Step 3
+# cannot use. It is updated through its owner (exakit_foreign_owner), never
+# moved or removed. Returns 0 once the exapump at <path> is at or above the
+# floor, 1 when it could not be updated, so the caller installs the kit's own.
+exapump_below_floor() {
+    _ebf_min="$(exakit_exapump_min_version)"
+    exakit_foreign_owner exapump "$EXAKIT_EXAPUMP_VERSION" "$1"
+    [ -n "$_efo_kind" ] || return 1
+    info "Your exapump $2 is older than $_ebf_min, which the kit needs, so the kit updates it with $_efo_owner."
+    _exakit_foreign_run exapump "$EXAKIT_EXAPUMP_VERSION" || return 1
+    _ebf_now="$(_exakit_probe_exapump_version "$1" 2>/dev/null || true)"
+    [ -n "$_ebf_now" ] && ! exakit_version_newer "$_ebf_min" "$_ebf_now" || return 1
+    ok "exapump updated to $_ebf_now ($_efo_owner)"
+    return 0
+}
+
 exapump_install() {
     if [ -e "$(exapump_cli)" ]; then exakit_reuse_ownership exapump "$(exapump_cli)"; fi
     [ "$(detect_arch)" != "unsupported" ] || \
@@ -168,7 +228,26 @@ exapump_install() {
             # the user's and is left alone; only the kit's own is replaced.
             _exi_have="$(printf '%s' "$_exi_out" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -1)"
             exakit_reuse_ownership exapump "$(exapump_cli)"
-            if exakit_component_is_managed exapump && [ -n "$_exi_have" ] && [ "$_exi_have" != "$EXAKIT_EXAPUMP_VERSION" ] && \
+            # A user's own exapump older than the floor cannot run Step 3: it is
+            # updated through its owner first (exapump_below_floor). One that
+            # cannot be is kept as it is, and the kit installs its own in
+            # EXAKIT_BIN_DIR and uses that one (exapump_cli prefers it).
+            _exi_user="$(exapump_cli)"
+            if ! exakit_component_is_managed exapump && [ -n "$_exi_have" ] && \
+               exakit_version_newer "$(exakit_exapump_min_version)" "$_exi_have"; then
+                if exapump_below_floor "$_exi_user" "$_exi_have"; then
+                    _exi_have="$(_exakit_probe_exapump_version "$_exi_user" 2>/dev/null || true)"
+                elif [ "$_exi_user" != "$EXAKIT_EXAPUMP_BIN" ]; then
+                    info "Your exapump $_exi_have is older than $(exakit_exapump_min_version), which the kit needs. The kit uses its own exapump instead and leaves yours as it is."
+                    _exi_have=""
+                    _exi_own=1
+                else
+                    warn "Your exapump $_exi_have is older than $(exakit_exapump_min_version), which the kit needs, and the kit cannot update it. Update it, then run the installer again."
+                fi
+            fi
+            if [ "${_exi_own:-0}" = 1 ]; then
+                _exi_own=0
+            elif exakit_component_is_managed exapump && [ -n "$_exi_have" ] && [ "$_exi_have" != "$EXAKIT_EXAPUMP_VERSION" ] && \
                [ "$(exapump_cli)" = "$EXAKIT_EXAPUMP_BIN" ]; then
                 info "exapump $_exi_have is installed; this kit ships $EXAKIT_EXAPUMP_VERSION - replacing it"
                 rm -f "$EXAKIT_EXAPUMP_BIN"
@@ -4835,8 +4914,14 @@ exakit_data_external_run() {
     # which then could not be interrupted at all.
     _der_int="$(trap -p INT)"
     trap ':' INT
+    # The wizard owns the terminal while it runs: the step's hold is lifted
+    # here, in the shell that took it (_ui_input_pause). In the installer the
+    # wizard is a new bash, which could not lift it, and what was typed at its
+    # questions did not show.
+    command -v _ui_input_pause >/dev/null 2>&1 && _ui_input_pause
     ( exakit_vs_connect_wizard )
     _der_rc=$?
+    command -v _ui_input_resume >/dev/null 2>&1 && _ui_input_resume
     if [ -n "$_der_int" ]; then eval "$_der_int"; else trap - INT; fi
     _exakit_log_file "INFO  data load: exakit connect (the external-source row) exited $_der_rc"
     case "$_der_rc" in

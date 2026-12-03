@@ -45,15 +45,14 @@ Install the Exasol starter kit from https://github.com/exasol-labs/exasol-person
 
 This kit sets up an analytics database on your own machine and connects your AI assistant to it. Everything runs locally, so your data stays with you. You see every SQL statement before it runs and can check each answer yourself.
 
-The install command sets up five components and connects them:
+
 
 | Component | What it does |
 |---|---|
-| [MCP server](https://github.com/exasol/mcp-server) | Let Claude, Cursor or other supported MCP clients query your database through a dedicated read-only login. One server runs beside the database at `http://127.0.0.1:4896/mcp`, or on the next free port, and every AI client uses that URL |
 | [Exasol&nbsp;Personal&nbsp;Local](https://github.com/exasol/exasol-personal) | An in-memory analytics database that runs on your machine |
 | [exapump](https://github.com/exasol-labs/exapump) | Loads CSV and Parquet files and runs SQL from your terminal |
-| [pyexasol](https://github.com/exasol/pyexasol) | The official Exasol Python driver, installed in its own environment |
-| [SQL&nbsp;preprocessor&nbsp;framework](https://github.com/exasol-labs/preprocessor-framework) | Lets add-ons such as Semantic Views and JSON Tables extend SQL in every session, with no setup per session |
+| [pyexasol](https://github.com/exasol/pyexasol)  | The official Exasol Python driver, installed in its own environment |
+| [MCP server](https://github.com/exasol/mcp-server) | Let Claude, Cursor or other supported MCP clients query your database through a dedicated read-only login. |
 
 It also gives your AI agent a skill for each part of the kit and for each Federation connector. They work in Claude Code, Codex, Cursor and any tool that reads the open skill standard, and an agent loads one only when the task needs it.
 
@@ -145,7 +144,7 @@ exakit mcp-setup
 
 The install connects every AI client it finds on your machine, without asking. Run `exakit mcp-setup` any time to add a client. It lists Claude, Codex, Cursor, GitHub Copilot, Gemini CLI, OpenCode and Continue, greys out the ones already connected or not installed, writes the config for the ones you pick and checks the connection. `exakit mcp-doctor` checks it again later.
 
-Two sample datasets are loaded for you: retail sales in `RETAIL_SALES` and bank transactions in `BANK_TRANSACTION`. The [data dictionary](data/data-dictionary.md) describes them, and [data/example-questions.md](data/example-questions.md) has 21 questions with reference SQL.
+Two sample datasets are loaded for you: retail sales in `RETAIL_SALES` and bank transactions in `BANK_TRANSACTION`. The [data dictionary](data/data-dictionary.md) describes them, and [data/example-questions.md](data/example-questions.md) has questions to ask your AI assistant about them.
 
 Try it: *"Which product category generated the most revenue? Show me the SQL before you run it."*
 
