@@ -1791,7 +1791,7 @@ function Request-ExakitMcpSetupOffer {
 $script:McpSidecarName = if ($env:EXAKIT_MCP_SIDECAR) { $env:EXAKIT_MCP_SIDECAR } else { "mcp" }
 $script:McpSidecarPort = if ($env:EXAKIT_MCP_SIDECAR_PORT) { [int]$env:EXAKIT_MCP_SIDECAR_PORT } else { 4896 }
 $script:SidecarPyYaml = if ($env:EXAKIT_SIDECAR_PYYAML) { $env:EXAKIT_SIDECAR_PYYAML } else { "PyYAML==6.0.3" }
-$script:McpSidecarImageFallback = "docker.io/exasol/mcp-server:2.4.0@sha256:ae13d5430dff463aa0817f5a188211820fb8c2565e95e477d5ca71b04bb50b68"
+$script:McpSidecarImageFallback = "docker.io/exasol/mcp-server:2.5.0@sha256:49f0eb37da7fe384ba84225131c6e32785d4d8aa4c30606bc67226ec7955e8d2"
 $script:McpBridgeFallback = "mcp-proxy@0.13.0"
 # The last apply's failure as the lines to show (the error, then its fix), for
 # a caller that ran it under -Quiet while a table owned the screen.

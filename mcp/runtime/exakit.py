@@ -17,7 +17,7 @@ from .paths import RuntimePaths
 DEFAULT_MCP_COMMAND = "uvx"                 # runs the Claude Desktop bridge below
 DEFAULT_MCP_PACKAGE = "exasol-mcp-server"
 # The version of the server the sidecar image is (its tag): CI keeps it equal to versions.json components.mcp.version.
-DEFAULT_MCP_VERSION = "2.4.0"
+DEFAULT_MCP_VERSION = "2.5.0"
 DEFAULT_SERVER_NAME = "exasol"
 # The kit's one MCP server: the launcher's (Exasol Personal 2.4.0+), a sidecar
 # next to the database answering Streamable HTTP on loopback, connected as the
